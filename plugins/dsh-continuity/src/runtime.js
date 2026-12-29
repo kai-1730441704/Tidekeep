@@ -14,6 +14,13 @@ export async function runtimeModule(name, root) {
 }
 
 export const service = (ctx, key) => typeof ctx.get === 'function' ? ctx.get(key) : ctx[key];
+export function agentService(ctx, agent, key) {
+  let preset;
+  try {
+    if (agent) preset = service(ctx, 'agentPresets')?.serviceFor?.(agent, key);
+  } catch { /* A wrapped agent may lack the context required by serviceFor. */ }
+  return preset ?? service(ctx, key);
+}
 export const rawService = (value) => value?.[Symbol.for('cordis.original')] ?? value;
 export const scopeSessionId = (context) => context?.session?.id ?? context?.agent?.session?.id ?? context?.agent?.id
   ?? (typeof context?.scope === 'string' ? context.scope : context?.scope?.session?.id ?? context?.scope?.id);

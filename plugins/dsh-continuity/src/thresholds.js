@@ -15,7 +15,7 @@ export function thresholds({ contextWindow, reservedCompletionTokens = 0,
     thresholdTokens, softTokens: Math.floor(thresholdTokens * 0.80), hardTokens: Math.floor(thresholdTokens * 0.96) };
 }
 
-export async function measurePressure({ agent, signal, tokenMeter, llm, policy = {} }) {
+export async function measurePressure({ agent, signal, tokenMeter, llm, policy = {}, v4Host = false }) {
   const header = agent.session.requestHeader?.()?.config;
   const route = header?.provider && header?.model ? header : agent.options;
   if (!route?.provider || !route?.model || !tokenMeter?.measure || !llm?.resolveModelInfo) return;
@@ -23,12 +23,16 @@ export async function measurePressure({ agent, signal, tokenMeter, llm, policy =
   const { totalTokens: currentTokens } = tokenMeter.measure(agent.session);
   if (!Number.isFinite(currentTokens) || currentTokens < 0) return;
   const info = await llm.resolveModelInfo(provider, model, signal);
-  const modelPolicy = policy.modelPolicies?.find((entry) => entry.provider === provider && entry.model === model);
+  const modelPolicy = policy?.modelPolicies?.find((entry) => entry.provider === provider && entry.model === model);
+  const v4Policy = Boolean(v4Host) || (typeof policy === 'object' && policy !== null && (
+    'quoteBeforeSummary' in policy || 'includeFailedToolCalls' in policy
+    || 'summaryToolResultLimits' in policy || 'maxSummaryOmissions' in policy
+  ));
   const budget = thresholds({
     contextWindow: info?.context?.contextWindow,
-    reservedCompletionTokens: route.maxTokens ?? info?.defaultMaxTokens ?? 0,
-    thresholdRatio: modelPolicy?.thresholdRatio ?? policy.thresholdRatio,
-    headroomTokens: modelPolicy?.headroomTokens ?? policy.headroomTokens,
+    reservedCompletionTokens: v4Policy ? 0 : (route.maxTokens ?? info?.defaultMaxTokens ?? 0),
+    thresholdRatio: modelPolicy?.thresholdRatio ?? policy?.thresholdRatio ?? (v4Policy ? 0.90 : undefined),
+    headroomTokens: modelPolicy?.headroomTokens ?? policy?.headroomTokens ?? (v4Policy ? 32_768 : undefined),
   });
   if (budget) return { ...budget, provider, model, currentTokens };
 }

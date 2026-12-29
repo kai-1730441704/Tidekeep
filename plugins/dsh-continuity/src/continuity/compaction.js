@@ -1,7 +1,7 @@
 import { protectedEvent, service } from '../runtime.js';
 import { messageText } from '../sanitizer.js';
 import { createStreamAssembler } from '../_shared/stream-assembler.js';
-import { COMPACTION_INSTRUCTION, directive, hasJournalControl, journal, ownerDate, prepareLoom, price } from './journal.js';
+import { directive, hasJournalControl, isCompactionInstruction, journal, ownerDate, prepareLoom, price } from './journal.js';
 import { evidenceContext, summaryTag } from './evidence.js';
 import { checkpoint, forgetVector, publicSlice, sameForgetVector, sealPrivacy, staleCheckpoint } from './privacy.js';
 import { cacheRatio } from './metrics.js';
@@ -152,7 +152,7 @@ function prepare(plugin, session, options, stats) {
   sealPrivacy(plugin, id);
   const system = messages[0]?.role === 'system' ? messages[0] : undefined;
   const index = messages.findLastIndex(m => m?.role === 'user'
-    && messageText(m).trim() === COMPACTION_INSTRUCTION
+    && isCompactionInstruction(messageText(m))
     && (!Array.isArray(m.content) || m.content.length === 1));
   if (index < 0) {
     plugin.log('instruction_mismatch');

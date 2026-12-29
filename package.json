@@ -1,6 +1,6 @@
 {
   "name": "dsh-local-memory",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local-first governed long-term memory & context-continuity plugin suite for DeepSeek Harness (DSH): dual-0.6B local embedding/reranking, C1 retrieval, evidence-grounded compaction continuity, KV-cache-aware tool pruning, permanent erasure, and hot-layer diff governance.",
   "type": "module",
   "license": "MIT",

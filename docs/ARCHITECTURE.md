@@ -10,7 +10,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ DSH Host (Node.js / Cordis · 0.3.x & 0.4.0-alpha.1 compat)                   │
+│ DSH Host (Node.js / Cordis · 0.3.x / 0.4.0-rc.2 / 0.4.1-alpha.1 compat)      │
 │                                                                              │
 │  ┌─────────────────────────┐  ┌──────────────────────────┐  ┌──────────────┐ │
 │  │ plugins/dsh-auto-recall │  │ plugins/dsh-continuity   │  │ dsh-memory-  │ │
@@ -114,15 +114,29 @@
 
 ---
 
-## 3. DSH `0.3.x / 0.4.0` 宿主适配层 / DSH `0.3.x / 0.4.0` Compatibility Layer
+## 3. DSH `0.3.x / 0.4.x` 宿主适配层 / DSH `0.3.x / 0.4.x` Compatibility Layer
 
-| 适配面 | DSH `0.3.0-rc.2` – `0.3.0-rc.5` | DSH `0.4.0-alpha.1` (`e018ed8b`) |
+| 适配面 | DSH `0.3.0-rc.2` – `0.3.0-rc.5` | DSH `0.4.0-rc.2` (`29eacede`) & `0.4.1-alpha.1` (`feb0b027`) |
 | :--- | :--- | :--- |
-| **认证与 HTTP/SSE 传输** | `connection:authentication` + `webServer.register` | `createOwnerCheck` 双键兼容 `connection:authentication` 与 `connection.authentication`（支持 LIFO 释放保留旧有效绑定）；面板采用相对路径 SSE（`dsh-mem/events`） |
-| **前端包与事件钩子** | 单参 `factory(require)` `client.js`；`'tool-calls'` 终态确认；`agent/pre-step` | 同步支持 `agent/request-error` + `agent/request-finish` 双监听与 `assistant/message` `event.time` 优先（回退 `timestamp`） |
-| **压缩输入解析** | 标准 `<compacted-summary>` 与 `PREAMBLE` | `journal.js` 新增 `stripRecentMessages` 顺序词法剥离 `<recent-messages>`（保护说明句与摘要正文）并兼容新版 `CHECKPOINT_PREAMBLE` |
-| **工具宿主与生态共存** | PTC 工具 schema 冻结兼容 | `dsh_memory_search` 与 `continuity_manage` 显式声明 `host: 'independent'`，兼容远程 SSH/exec-host；与 `@deepseek-ai/dsh-tool-session-query` 零工具名冲突可共存 |
-| **配置 Schema 说明** | 完全支持 | Standard Schema `Config` 运行与配置同步完全正常；仅上游 `dsh config schema` 诊断标为 `unsupported` |
+| **认证、HTTP/SSE 与 LLM 路由** | `connection:authentication` + `webServer.register`；读取 `llm.adapters` | `createOwnerCheck` 双键兼容 `connection:authentication` 与 `connection.authentication`（LIFO 释放保留旧有效绑定）；相对路径 SSE（`dsh-mem/events`）；`reverse-rpc.js` 优先调用公开 `llm.listProviders()` 并统一解析 `LlmError` 大写/拒答错误码与 `failure` 嵌套载荷 |
+| **Preset 隔离与压力预算** | 直接通过 `ctx` 读取 `compaction` / `toolResultPruner`；预算扣除 `reservedCompletionTokens` | `agentService(ctx, agent, key)` 经 `agentPresets.serviceFor` 穿透 Web/Desktop preset 隔离；`thresholds.js` 通过 `v4Policy` 区分 `0.4.0+` 公式（不扣 `reservedCompletionTokens`、默认 `0.90 / 32_768`），避免误伤 `0.3.0-rc.4/5`；`requestFinish` 补齐 `max-tokens` 溢出恢复 |
+| **压缩指令与超窗/遗忘守卫** | 单一 `COMPACTION_INSTRUCTION`、`<compacted-summary>` 与 `PREAMBLE` | `journal.js` / `compaction.js` 通过 `isCompactionInstruction` 同时匹配标准版与 `0.4.1-alpha.1` 精简版 `COMPACTION_INSTRUCTION_V041`；`<recent-messages>` 顺序词法剥离 + 新版 `CHECKPOINT_PREAMBLE`；严格字面 `OMISSION_NOTE` Fail-Closed 前缀对齐与 `groupTurns` `forgetFloor` 跨轮守卫 |
+| **上下文源与 PTC 主动召回** | 基础上下文源过滤；直调 `dsh_memory_search` 工具与 `'tool-calls'` 终态确认 | 补齐 14 项 `0.4.0+` 尾随非对话 `role: 'user'` 上下文源过滤及 `tool-jobs` 空闲唤醒路由守卫；`0.4.1-alpha.1` 默认 `ptc`（`run_code` 沙箱）模式下以 `rootCallId` / `tool/ptc-dispatch` 打通采纳确认、历史过期擦除与 `filterDerived` 隐私剥离 |
+| **工具宿主与生态共存** | PTC 工具 schema 冻结兼容；Standard Schema `Config` 完全支持 | `dsh_memory_search` 与 `continuity_manage` 声明 `host: 'independent'`（兼容远程 SSH/exec-host）；与 `@deepseek-ai/dsh-session-search-sqlite` 及 `@deepseek-ai/dsh-tool-session-query` 零冲突共存；`chat` 预设白名单与 `dsh config schema` 诊断边界见下方说明 |
+
+**`0.4.0-rc.2` / `0.4.1-alpha.1` 关键机制细节**：
+- **`agentService` 穿透 preset 隔离（`dsh-continuity/src/runtime.js`, `checkpoint.js`, `pruner.js`）**：`agentService(ctx, agent, key)` 优先通过 `agentPresets.serviceFor(agent, key)` 解析目标会话所属 preset 内的 `compaction` 配置与 `toolResultPruner` 实例（在缺失 `agentPresets` 或包装 agent 不支持时自动回退根 `service(ctx, key)`），确保 Web/Desktop 多 preset 隔离下压前检查点与空闲裁剪持续生效。
+- **`v4Policy` 压力公式区分与 `max-tokens` 溢出恢复（`thresholds.js`, `checkpoint.js`）**：仅当宿主暴露 `agentPresets`（`v4Host`）或策略配置包含 `0.4.0` 专有键（`quoteBeforeSummary`、`includeFailedToolCalls`、`summaryToolResultLimits`、`maxSummaryOmissions`）时才启用 `v4Policy`（`reservedCompletionTokens = 0`、默认 `thresholdRatio = 0.90`、`headroomTokens = 32_768`），严格不改变 `0.3.0-rc.4/5` 预算计算；同时 `requestFinish` 识别 `reason.kind === 'max-tokens'`（且携带 `maxTokens`）并按 `OVERFLOW` 路径触发硬刷写恢复。
+- **双版 `COMPACTION_INSTRUCTION`、严格字面 `OMISSION_NOTE` Fail-Closed 与 `forgetFloor` 跨轮守卫（`journal.js`, `compaction.js`, `privacy.js`）**：
+  - `isCompactionInstruction` 同时接受经典版 `COMPACTION_INSTRUCTION` 与 `0.4.1-alpha.1` 精简版 `COMPACTION_INSTRUCTION_V041`，避免上游指令精简导致误报 `instruction_mismatch`。
+  - 超窗重试裁剪时，仅当首条消息通过 `isOmissionNote` 严格字面核验（精确两键 `role`/`content`、正文为 `'[... earlier messages omitted ...]'`）且尾部在派生事件流中具备**唯一非零偏移匹配**（且紧邻前一条真实消息不与之不可区分）时才允许对齐；否则 `publicSlice` 立即 fail-closed 返回 `{ neutral: true }`（且省略占位不计入有效对话消息）。
+  - `groupTurns(plugin, session, rows, excluded, floor)` 将同一轮次分组内任意 `seq < floor` 的非 `system/message`、非压缩摘要事件标记为 `group.blocked = true`，防止已遗忘轮次经跨轮工具或消息关联复活。
+- **PTC `run_code` 主动召回追踪与 `ptcDispatchHasMemory` 防误擦（`active-tool.js`, `adoption.js`, `privacy.js`）**：
+  - `adoption.js` 结合 `ptcSessionRootCalls`（`WeakMap<session, Set>`）与有界 `ptcMemoryRootCalls`（128 会话 LRU `Map`，单会话上限 2,048 条 `rootCallId`）及 `ptcScannedSessions`（`WeakSet` 延迟扫描 `session.snapshotEvents()`，并在 `session/disposed` 时释放）记录经 `run_code` 派发 `dsh_memory_search` 的根调用。
+  - `ptcDispatchHasMemory` 过滤 `isError: true` 与空命中状态（`no_match` / `blocked` / `invalid_query` / `already_loaded` / `timeout` / `unavailable` / `limit_reached` / `disabled` 且无 `evidence`/`coldMatches`），防止误擦未实际加载记忆的普通 `run_code` 结果；对无法 JSON 解析或被 spill 截断的载荷保持 fail-closed 视为含记忆。
+  - `llm/stream` 基于 `rootCallId` 核对序列化输出并完成采纳确认或历史过期擦除（`[memory result expired]`）；`dsh-continuity` 的 `filterDerived` 同步扫描 `tool/ptc-dispatch` / `tool/ptc-dispatch-start`，将 `rootCallId` 纳入压缩隐私剥离范围。
+- **14 个新上下文源与 `tool-jobs` 空闲唤醒守卫（`conversation-rules.js`, `reverse-rpc.js`）**：两端同步将 14 项 `0.4.0+` 尾随非对话 `role: 'user'` 注入源（`latest-reminder`、`session-reference`、`plugin-reference`、`action-cards`、`todo-reminder`、`tool-goal`、`tool-jobs`、`cua-held-inputs`、`cua-inputs-released`、`cua-activity`、`hooks-claude-code`、`hooks-codex`、`timeline-priority`、`dsh-session-title-llm`）排除出真实用户回合判定；`reverse-rpc.js:ordinaryChat` 在倒序扫描遇到 `tool-jobs` 后若早于真实用户回合先遇到 `assistant` 消息即拒绝捕获路由，避免空闲会话后台任务通知借旧用户回合触发提纯。
+- **`session-search-sqlite` 零冲突隔离与宿主预设边界**：与默认挂载的 `@deepseek-ai/dsh-session-search-sqlite` 及实验性 `@deepseek-ai/dsh-tool-session-query` 在工具名、Cordis 服务名与本地数据库文件上完全独立、零冲突共存；但宿主会话日志及 `session-search-sqlite` 派生索引由宿主维护，位于本地 `mem_v2.sqlite` 遗忘作用域之外。`0.4.1-alpha.1` 的 `chat` 预设自带 `includeRuntimeContext: false` 与工具白名单 `[web_search, web_fetch]`（被动 `dsh-auto-recall` 与连续性隐私记录仍正常，不强行对抗宿主模式语义）；Standard Schema `Config` 运行与同步正常，仅 `dsh config schema` 诊断标为 `unsupported`。
 
 ---
 

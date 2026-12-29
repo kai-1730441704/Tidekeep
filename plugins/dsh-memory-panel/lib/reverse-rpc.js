@@ -5,13 +5,73 @@ import { cloudSettings } from './environment.js';
 
 const defaultProviders = new Set(['deepseek-official', 'deepseek-account', 'deepseek', 'openai', 'anthropic']);
 const defaultModels = new Set(['deepseek-flash', 'deepseek-pro', 'deepseek-chat', 'deepseek-reasoner', 'deepseek-v4-flash', 'deepseek-v4-pro']);
+const NON_DIALOGUE_CONTEXT_SOURCES = new Set([
+  'compact-checkpoint',
+  'compaction',
+  'auto-recall',
+  'runtime-context',
+  'skill-catalog',
+  'tool-registry',
+  'time-context',
+  'tmux-context',
+  'agent-instructions',
+  'skill-invocation',
+  'repeat-tool-reminder',
+  'working-directory',
+  'model-selection',
+  'user-approval',
+  'ptc-mode',
+  'plan-mode',
+  'latest-reminder',
+  'session-reference',
+  'plugin-reference',
+  'action-cards',
+  'todo-reminder',
+  'tool-goal',
+  'tool-jobs',
+  'cua-held-inputs',
+  'cua-inputs-released',
+  'cua-activity',
+  'hooks-claude-code',
+  'hooks-codex',
+  'timeline-priority',
+  'dsh-session-title-llm',
+]);
+
+function registeredProviders(llm) {
+  if (typeof llm?.listProviders === 'function') {
+    try {
+      const list = llm.listProviders();
+      if (Array.isArray(list) || list instanceof Set) {
+        const ids = new Set();
+        for (const item of list) {
+          const id = typeof item === 'string' ? item : item?.id;
+          if (typeof id === 'string' && id) ids.add(id);
+        }
+        return ids;
+      }
+    } catch { /* Fall back to adapter map when public provider listing fails. */ }
+  }
+  return llm?.adapters instanceof Map ? new Set(llm.adapters.keys()) : null;
+}
 
 function failure(err, signal) {
-  const status = Number(err?.status ?? err?.statusCode ?? err?.code ?? err?.response?.status);
-  if (signal?.aborted || err?.name === 'AbortError') return 'aborted';
-  if (status === 429 || err?.code === 'rate_limit') return 'rate_limit';
-  if (err?.code === 'route_unconfigured') return 'route_unconfigured';
-  if (['model_not_found', 'provider_not_found', 'route_unavailable', 'route_not_ready'].includes(err?.code)
+  const target = err?.failure ?? err?.error ?? err;
+  const code = String(target?.code ?? err?.code ?? '').toLowerCase();
+  const status = Number(
+    target?.status ?? target?.statusCode ?? target?.response?.status
+      ?? err?.status ?? err?.statusCode ?? err?.response?.status ?? target?.code ?? err?.code,
+  );
+  if (signal?.aborted || err?.name === 'AbortError' || target?.name === 'AbortError' || code === 'aborted') {
+    return 'aborted';
+  }
+  if (code === 'content_refused') return 'refused';
+  if (status === 429 || code === 'rate_limit' || code === 'http_429') return 'rate_limit';
+  if (code === 'route_unconfigured') return 'route_unconfigured';
+  if (['model_not_found', 'provider_not_found', 'route_unavailable', 'route_not_ready',
+    'no_adapter', 'unknown_model', 'account_sign_in_required', 'missing_credential',
+    'model_unsupported', 'invalid_credential', 'account_token_invalid', 'no_credential_store',
+    'auth', 'http_404'].includes(code)
       || status === 404) return 'route_not_ready';
   return 'network_error';
 }
@@ -44,14 +104,15 @@ export function createReverseRpc({ ctx, config = {}, sandbox, state, authorize, 
   function routeStatus() {
     const enabled = settings().enabled && !state.disposed;
     const llm = enabled ? getHostLlm() : undefined;
+    const providers = registeredProviders(llm);
     const provider = config.distillProvider ?? state.lastLlmRoute?.provider
-      ?? (llm?.adapters instanceof Map
-        ? [...allowedProviders].find(id => llm.adapters.has(id))
+      ?? (providers
+        ? [...allowedProviders].find(id => providers.has(id))
         : 'deepseek-official');
     const model = config.distillModel ?? state.lastLlmRoute?.model;
     const configured = allowed(provider, model);
     const ready = enabled && configured && !!llm
-      && (!(llm.adapters instanceof Map) || llm.adapters.has(provider))
+      && (!providers || providers.has(provider))
       && (typeof llm.prepareCall === 'function' || typeof llm.stream === 'function');
     return {
       enabled,
@@ -66,8 +127,18 @@ export function createReverseRpc({ ctx, config = {}, sandbox, state, authorize, 
     if (state.disposed || state.forgetFrozen || state.reconnecting || options.purpose || options.signal?.aborted
         || protectedRoute(options) || protectedRoute(options.policy) || protectedRoute(options.meta)) return false;
     const sid = options.sessionId;
-    const turn = options.messages?.findLast?.(m => m?.role === 'user'
-      && !['runtime-context', 'auto-recall'].includes(m.source?.kind ?? m.meta?.source?.kind));
+    let turn, sawToolJobs = false;
+    for (let i = (options.messages?.length ?? 0) - 1; i >= 0; i--) {
+      const m = options.messages[i];
+      // A job notification after the assistant starts a new turn on an idle session.
+      if (sawToolJobs && m?.role === 'assistant') return false;
+      if (m?.role !== 'user') continue;
+      const kind = m.source?.kind ?? m.meta?.source?.kind;
+      if (kind === 'tool-jobs') sawToolJobs = true;
+      if (NON_DIALOGUE_CONTEXT_SOURCES.has(kind)) continue;
+      turn = m;
+      break;
+    }
     if (turn && (!['user', 'user-question-reply'].includes(turn.source?.kind ?? turn.meta?.source?.kind ?? 'user')
         || protectedRoute(turn) || protectedRoute(turn.source) || protectedRoute(turn.meta) || protectedRoute(turn.meta?.source))) return false;
     if ((getRoutePolicy && !sid) || ((getRoutePolicy || options.messages) && !turn)) return false;
@@ -230,7 +301,7 @@ export function createReverseRpc({ ctx, config = {}, sandbox, state, authorize, 
         if (signal?.aborted) return { ok: false, error: 'aborted' };
         if (!ev || typeof ev !== 'object') continue;
         if (ev.type === 'error' || ev.type === 'abort') {
-          streamError = ev.type === 'abort' ? 'aborted' : failure(ev.error ?? ev, signal);
+          streamError = ev.type === 'abort' ? 'aborted' : failure(ev.failure ?? ev.error ?? ev, signal);
           break;
         }
         assembler.push(ev);
@@ -245,7 +316,7 @@ export function createReverseRpc({ ctx, config = {}, sandbox, state, authorize, 
         else if (['refused', 'refusal', 'content_filter', 'content-filter'].includes(kind)) streamError = 'refused';
         else if (kind === 'aborted') streamError = 'aborted';
         else if (kind === 'rate_limit') streamError = 'rate_limit';
-        else if (kind === 'error') streamError = failure(reason?.error ?? reason, signal);
+        else if (kind === 'error') streamError = failure(reason?.failure ?? reason?.error ?? reason, signal);
       }
       if (signal?.aborted) return { ok: false, error: 'aborted' };
       if (streamError) return { ok: false, error: streamError };

@@ -83,7 +83,8 @@ python scripts/setup-models.py --model-root /abs/path/to/models --download-all -
 | DSH 版本 / 运行组件 | 支持状态 | 实测核验细节与边界说明 |
 | :--- | :--- | :--- |
 | **DSH `0.3.0-rc.2` – `0.3.0-rc.5`** *(当前桌面推送版)* | **完全支持** | 已逐包源码核验：内置 `client.js` 单参 `factory(require)`、`'tool-calls'` 流式终态确认与 PTC 工具 schema 兼容；要求 Node `>= 22.16.0`（Desktop `0.3.0-rc.5` 内置 Node `24.22.3`） |
-| **DSH `0.4.0-alpha.1`** *(上游最新版 `e018ed8b`)* | **核心运行时已适配** | 已适配：`agent/request-error` + `agent/request-finish` 双监听、`<recent-messages>` 顺序词法剥离与新版序言、`host: 'independent'` 远程 SSH/exec-host 支持、`connection:authentication` + `connection.authentication` 双键兼容（含 LIFO 释放）、相对路径 SSE（`dsh-mem/events`）。需 Node `^24.22.3 \|\| >=26.13.1`。**诚实边界**：Standard Schema `Config` 运行与同步均正常，仅 `dsh config schema` 诊断标为 `unsupported`；与实验性 `@deepseek-ai/dsh-tool-session-query` 零工具名冲突可共存 |
+| **DSH `0.4.0-rc.2`** *(上游 `29eacede`)* | **核心运行时已适配** | 在 `0.4.0-alpha.1` 基础适配（双键认证 + LIFO 释放、相对路径 SSE、`host: 'independent'`、`<recent-messages>` 词法剥离与 `request-error`/`request-finish` 双监听）之上，已适配 14 项 `0.4.0+` 新增尾随非对话 `role: 'user'` 上下文源过滤、`agentPresets.serviceFor` 穿透 Web/Desktop preset 隔离的 `toolResultPruner` / `compaction`、`0.4.0` 压缩压力预算公式（不扣 `reservedCompletionTokens`、默认 `0.90 / 32_768`）、超窗重试字面 `OMISSION_NOTE` Fail-Closed 前缀对齐、`max-tokens` 溢出恢复、`LlmError` 大写/拒答错误码与公开 `llm.listProviders()`；与默认挂载的 `@deepseek-ai/dsh-session-search-sqlite` 及实验性 `@deepseek-ai/dsh-tool-session-query` 零工具名/服务名/索引冲突共存（**诚实边界**：宿主会话日志及 `session-search-sqlite` 派生索引位于本地 `mem_v2.sqlite` 遗忘作用域之外）。需 Node `^24.22.3 \|\| >=26.13.1` |
+| **DSH `0.4.1-alpha.1`** *(上游 `feb0b027`)* | **核心运行时已适配** | 在 `0.4.0-rc.2` 基础上新增双版本 `COMPACTION_INSTRUCTION` 匹配（兼容上游精简版压缩指令），以及默认 **`ptc`（`run_code` 沙箱）模式**下 `dsh_memory_search` 的 `rootCallId` / `tool/ptc-dispatch` 主动召回采纳确认、历史过期擦除与 `filterDerived` 隐私剥离。**诚实边界**：`chat` 预设自带 `includeRuntimeContext: false` 与工具白名单 `[web_search, web_fetch]`（被动 `dsh-auto-recall` 与连续性隐私记录仍正常，不强行对抗宿主模式语义）；Standard Schema `Config` 运行正常，仅 `dsh config schema` 诊断标为 `unsupported` |
 | **Python 运行时** | `>= 3.11` *(测试于 `3.13`)* | 核心仅 3 个依赖（`numpy`、`pydantic`、`markdown-it-py`）；`scripts/backup-restore.py` 100% 纯标准库 |
 | **SQLite 存储** | `user_version=4` / `meta.schema_version='5'` | WAL 模式，零外部数据库服务；迁移前自动通过 `VACUUM main INTO` 生成 `.vN.bak` 一致性快照 |
 | **可选 GPU 栈 (`L0`)** | Windows + NVIDIA CUDA 12/13 已实测 | `Qwen3-Embedding-0.6B` (Q8_0 `llama-server`) + `Qwen3-Reranker-0.6B` (`bfloat16` PyTorch)；Linux/macOS 开箱支持 CPU `L3` 并可指向本机 POSIX `llama-server` |
@@ -136,7 +137,7 @@ python scripts/setup-models.py --model-root /abs/path/to/models --download-all -
 | 启动报 `python` 找不到或 `ModuleNotFoundError` | Windows/Linux 默认解释器不同或未装到目标环境 | 在 `cordis.patch.yml` 显式配置 `pythonBin`（或 `DSH_PYTHON_BIN`），并在该解释器执行 `pip install -r requirements.txt` |
 | `--download-llama` 找不到 Windows CUDA 12 包 | 上游 `llama.cpp` 最新 release 资产命名变动 | 传入 `--llama-tag <release-tag>` 锁定已知含 CUDA 12 构建的版本，或先用 `--dry-run` 预演 |
 | `backup-restore.py restore` 报 `forgetEpoch` 拒绝 | 备份归档的 `forgetEpoch` 低于当前库，恢复会导致已永久遗忘记忆复活 | 优先使用更新的备份；仅在明确知情且确需回滚时传入 `--allow-forget-rollback` |
-| DSH `0.4.0` 下 `dsh-continuity` 报 `instruction_mismatch` | 上游或内置压缩插件改写了默认压缩指令 | 检查 `dsh-compaction-basic` 配置（详见 [`examples/cordis.patch.example.yml`](examples/cordis.patch.example.yml)）；未匹配时将自动安全回退原生摘要 |
+| DSH `0.4.x` 下 `dsh-continuity` 报 `instruction_mismatch` | 上游或自定义压缩插件改写了默认压缩指令 | 已内置兼容标准版与 `0.4.1` 精简版指令；若仍未匹配，请检查 `dsh-compaction-basic` 配置（详见 [`examples/cordis.patch.example.yml`](examples/cordis.patch.example.yml)），未匹配时将自动安全回退原生摘要 |
 
 **卸载与清理**：
 1. 从 DSH `cordis.patch.yml` 移除 `memory-panel`、`auto-recall`、`continuity` 节点并重启 DSH（进程退出时 Win64 Job Object / POSIX 进程组会自动回收全部子进程）。
@@ -148,8 +149,8 @@ python scripts/setup-models.py --model-root /abs/path/to/models --download-all -
 
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — 完整 RTX 5080 评测表、合成 200 条与 LoCoMo-10 v3 全类分解、竞品口径说明及复现命令
 - **[`docs/MODELS.md`](docs/MODELS.md)** — 双 0.6B 目录布局、`setup-models.py` 镜像/锁版本/缓存清理、模型签名漂移检测与非 CUDA 说明
-- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — 系统拓扑、迁前快照、索引感知降级、跨层脱敏 trace、级联遗忘与 DSH `0.3.x / 0.4.0` 适配架构
-- **[`CHANGELOG.md`](CHANGELOG.md)** — `v0.2.0` 与 `v0.1.0` 版本变更日志
+- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — 系统拓扑、迁前快照、索引感知降级、跨层脱敏 trace、级联遗忘与 DSH `0.3.x / 0.4.x` 适配架构
+- **[`CHANGELOG.md`](CHANGELOG.md)** — `v0.2.1`、`v0.2.0` 与 `v0.1.0` 版本变更日志
 
 **Roadmap（按需迭代，克制不画饼）**：
 - **后台蓝绿影子向量重建 CLI**：在更换 embedding 模型或出现 `model_sig_mismatch` 时支持零停机双表重建与原子切换。

@@ -25,6 +25,20 @@ export const RECALL_CONTEXT_SOURCES = new Set([
   'user-approval',
   'ptc-mode',
   'plan-mode',
+  'latest-reminder',
+  'session-reference',
+  'plugin-reference',
+  'action-cards',
+  'todo-reminder',
+  'tool-goal',
+  'tool-jobs',
+  'cua-held-inputs',
+  'cua-inputs-released',
+  'cua-activity',
+  'hooks-claude-code',
+  'hooks-codex',
+  'timeline-priority',
+  'dsh-session-title-llm',
 ]);
 
 export function getMessageSourceKind(message) {

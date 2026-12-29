@@ -354,6 +354,22 @@ export const privacyMethods = {
   },
 };
 
+const OMISSION_NOTE = '[... earlier messages omitted ...]';
+function hasOnlyKeys(value, first, second) {
+  return value !== null && typeof value === 'object' && Reflect.ownKeys(value).length === 2
+    && Object.hasOwn(value, first) && Object.hasOwn(value, second);
+}
+
+function isOmissionNote(message) {
+  if (message?.role !== 'user' || !hasOnlyKeys(message, 'role', 'content') || blockedEvent(null, message)) return false;
+  const { content } = message;
+  if (content === OMISSION_NOTE) return true;
+  if (!Array.isArray(content) || content.length !== 1) return false;
+  const part = content[0];
+  return hasOnlyKeys(part, 'type', 'text') && Object.getPrototypeOf(part) === Object.prototype
+    && part.type === 'text' && part.text === OMISSION_NOTE;
+}
+
 // Surface indices are positions, not log sequence numbers. A prior replacement
 // can even have a larger sequence number than the raw turns following it.
 function matchPrefix(session, region, system) {
@@ -363,27 +379,51 @@ function matchPrefix(session, region, system) {
   const head = first?.type === 'system/message';
   if (head && !isDeepStrictEqual(derive(session, first), system)) return;
   if (!head && system) return;
-  const rows = [];
-  for (let i = head ? 1 : 0; i < nodes.length && rows.length < region.length; i++) {
+  const start = head ? 1 : 0;
+  if (region.length <= 1 || !isOmissionNote(region[0])) {
+    const rows = [];
+    for (let i = start; i < nodes.length && rows.length < region.length; i++) {
+      const seq = nodes[i];
+      const event = eventAt(session, seq);
+      if (!event || event.seq !== seq) return;
+      const message = derive(session, event);
+      if (message === null) continue;
+      if (!isDeepStrictEqual(message, region[rows.length])) return;
+      rows.push({ seq, event, message });
+    }
+    return rows.length === region.length ? rows : undefined;
+  }
+  const derived = [];
+  for (let i = start; i < nodes.length; i++) {
     const seq = nodes[i];
     const event = eventAt(session, seq);
     if (!event || event.seq !== seq) return;
     const message = derive(session, event);
     if (message === null) continue;
-    if (!isDeepStrictEqual(message, region[rows.length])) return;
-    rows.push({ seq, event, message });
+    derived.push({ seq, event, message });
   }
-  return rows.length === region.length ? rows : undefined;
+  const tail = region.slice(1);
+  let match = -1, matchCount = 0;
+  for (let offset = 0; offset <= derived.length - tail.length; offset++) {
+    if (tail.every((msg, k) => isDeepStrictEqual(derived[offset + k].message, msg))) {
+      matchCount++;
+      match = offset;
+    }
+  }
+  if (matchCount !== 1 || match === 0) return;
+  // A real user message at the boundary can be indistinguishable from the note.
+  if (isDeepStrictEqual(derived[match - 1].message, region[0])) return;
+  return [{ omittedNote: true, seq: -1, event: null, message: region[0] }, ...derived.slice(match, match + tail.length)];
 }
 
 // Include off-surface boundaries and the remainder of a partially retained turn.
 // A user message can be queued just before its turn/start.
-export function groupTurns(plugin, session, rows, excluded) {
+export function groupTurns(plugin, session, rows, excluded, floor = 0) {
   const bySeq = new Map(), origins = new Map();
   let start = Infinity;
   let end = -1;
   for (const row of rows) {
-    if (checkpoint(row.message)) continue;
+    if (row.omittedNote || checkpoint(row.message)) continue;
     const { seq } = row;
     const event = row.event ?? eventAt(session, seq);
     if (isToolResultReplace(event)) {
@@ -423,7 +463,8 @@ export function groupTurns(plugin, session, rows, excluded) {
     if (row) row.group = group;
     if (origins.has(seq)) origins.set(seq, group);
     if (!event.type.startsWith('compaction/') && !checkpoint(eventMessage(event.data))
-      && (excluded.has(seq) || row?.blocked || restrictedEvent(plugin, event))) group.blocked = true;
+      && ((seq < floor && event.type !== 'system/message') || excluded.has(seq)
+        || row?.blocked || restrictedEvent(plugin, event))) group.blocked = true;
     if (!open && queued.size && event.type === 'assistant/message') {
       group.paired = true;
       group = {};
@@ -441,6 +482,7 @@ export function groupTurns(plugin, session, rows, excluded) {
   if (origins.size) {
     let assistant;
     for (const row of rows) {
+      if (row.omittedNote) continue;
       const { message } = row;
       const results = resultParts(message);
       if (!bySeq.has(row.seq) && !checkpoint(message)) {
@@ -453,7 +495,7 @@ export function groupTurns(plugin, session, rows, excluded) {
       if (!results.length) assistant = message.role === 'assistant' ? row : undefined;
     }
   }
-  if (rows.some(row => !row.group && !checkpoint(row.message))) throw new Error('unmatched turn');
+  if (rows.some(row => !row.omittedNote && !row.group && !checkpoint(row.message))) throw new Error('unmatched turn');
 }
 
 const recallPlugins = new Set(['dsh-auto-recall', 'dsh-memory', 'dsh-memory-search']);
@@ -503,7 +545,7 @@ function revoked(source, policy) {
 
 // The host can put our capsule in a shared runtime snapshot and omit names on
 // tool results. Match sections and paired call IDs, never the words of a user.
-function filterDerived(region, drop, stale, policy) {
+function filterDerived(region, drop, stale, policy, session) {
   const calls = new Set();
   const expired = new Set();
   const edited = new Map();
@@ -515,6 +557,14 @@ function filterDerived(region, drop, stale, policy) {
       if (id == null) continue;
       if (memoryTool(part) || memoryTool(m) || recallPlugins.has(m.source?.plugin)) calls.add(id);
       if (stale || revoked(m.source, policy) || revoked(part, policy) || revoked(part.source, policy)) expired.add(id);
+    }
+  }
+  if (session) {
+    for (const event of eventsSince(session)) {
+      if ((event?.type === 'tool/ptc-dispatch' || event?.type === 'tool/ptc-dispatch-start')
+          && event.data?.name === 'dsh_memory_search' && event.data?.rootCallId != null) {
+        calls.add(event.data.rootCallId);
+      }
     }
   }
   for (const [i, m] of region.entries()) {
@@ -638,18 +688,21 @@ export function publicSlice(plugin, session, region, system, stale, policy) {
   let rows;
   try { rows = matchPrefix(session, region, system); } catch { /* Handle mapping failures below. */ }
   if (!rows) {
-    if (risk) return { neutral: true };
+    // An unverified omission marker must not pass through the public fallback.
+    if (risk || (region[0]?.role === 'user' && messageText(region[0]) === OMISSION_NOTE)) return { neutral: true };
     for (const event of eventsSince(session)) if (restrictedEvent(plugin, event)) return { neutral: true };
   }
   const drop = new Set();
   if (rows) {
     rows.forEach((row, i) => {
+      if (row.omittedNote) return;
       if (row.seq < floor) excluded.add(row.seq);
       row.blocked = hits[i] || excluded.has(row.seq) || blockedEvent(row.event, row.message)
         || isToolResultReplace(row.event) && excludedSource(plugin, row.event, excluded);
     });
-    groupTurns(plugin, session, rows, excluded);
+    groupTurns(plugin, session, rows, excluded, floor);
     rows.forEach((row, i) => {
+      if (row.omittedNote) return;
       if (row.blocked && !excluded.has(row.seq)) {
         const record = plugin.live.get(session.id);
         const kind = protectedEvent(row.event) || privateRecord(row.message) ? 'private' : 'restricted';
@@ -665,7 +718,7 @@ export function publicSlice(plugin, session, region, system, stale, policy) {
   const live = plugin.live.get(session.id);
   const invalid = stale || !canDisclose(policy, live) || live?.scopeChanged
     || (live?.scope && !matchesScope(live.scope, policy.scope));
-  const edited = filterDerived(region, drop, invalid, policy);
+  const edited = filterDerived(region, drop, invalid, policy, session);
   filterNoOp(region, rows, drop);
   let touched = repairToolPairing(region, drop, edited) || privacyDrop;
   const kept = [], positions = [];
@@ -680,7 +733,7 @@ export function publicSlice(plugin, session, region, system, stale, policy) {
   }
   const conversational = m => m.role === 'assistant' || (m.role === 'user' && isHumanMessage(m));
   const changed = touched || drop.size > 0 || edited.size > 0;
-  if (changed && !kept.some(conversational)) return { neutral: true };
+  if (changed && !kept.some((m, k) => !rows?.[positions[k]]?.omittedNote && conversational(m))) return { neutral: true };
   // Keep the verified log positions aligned with the exact public slice.
   return { kept, drop, touched, changed, positions, rows: rows && positions.map(i => rows[i]) };
 }

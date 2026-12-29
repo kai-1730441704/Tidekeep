@@ -4,6 +4,26 @@
 
 ---
 
+## [0.2.1] - 2026-12
+
+### 适配与新增 / Compatibility & Added
+- **DSH `0.4.0-rc.2` (`29eacede`) 核心运行时全量适配**：
+  - `dsh-auto-recall`（`conversation-rules.js`）与 `dsh-memory-panel`（`reverse-rpc.js`）同步补齐 14 项 `0.4.0+` 新增尾随非对话 `role: 'user'` 上下文源过滤（`latest-reminder`、`session-reference`、`plugin-reference`、`action-cards`、`todo-reminder`、`tool-goal`、`tool-jobs`、`cua-*`、`hooks-*`、`timeline-priority`、`dsh-session-title-llm`），并在 `reverse-rpc.js` 增加 `tool-jobs` 空闲唤醒路由守卫。
+  - `dsh-continuity` 新增 `agentService`（经 `agentPresets.serviceFor` 穿透 Web/Desktop preset 隔离访问 `compaction` 与 `toolResultPruner`）、`thresholds.js` `v4Policy` 压力预算公式区分（不扣 `reservedCompletionTokens`、默认 `0.90 / 32_768`，避免影响 `0.3.0-rc.4/5`）以及 `checkpoint.js:requestFinish` 的 `max-tokens` 溢出恢复路径。
+  - `dsh-memory-panel`（`reverse-rpc.js`）优先调用公开 `llm.listProviders()`（回退 `llm.adapters`），并补齐 `LlmError` 大写/拒答错误码（`CONTENT_REFUSED`、`HTTP_429`、认证/路由缺失码）与嵌套 `failure` 载荷解析。
+  - 核验与默认挂载的 `@deepseek-ai/dsh-session-search-sqlite` 及实验性 `@deepseek-ai/dsh-tool-session-query` 零工具名/服务名/索引冲突共存，并在文档明确宿主会话日志及 `session-search-sqlite` 派生索引位于本地 `mem_v2.sqlite` 遗忘作用域之外。
+- **DSH `0.4.1-alpha.1` (`feb0b027`) 运行时适配**：
+  - `dsh-continuity`（`journal.js` / `compaction.js`）新增 `COMPACTION_INSTRUCTION_V041` 双版本压缩指令匹配，兼容上游精简版压缩指令。
+  - `dsh-auto-recall`（`active-tool.js` / `adoption.js`）与 `dsh-continuity`（`privacy.js:filterDerived`）适配默认 `ptc`（`run_code` 沙箱）模式下 `dsh_memory_search` 的 `rootCallId` / `tool/ptc-dispatch` 主动召回采纳确认、历史过期擦除与压缩隐私剥离。
+
+### 加固与修复 / Hardening & Fixes
+- **PTC 主动召回反误擦加固**：`adoption.js` 使用 `WeakMap` + 128 会话有界 LRU `Map`（单会话上限 2,048 条）与 `session/disposed` 清理追踪 PTC 根调用；新增 `ptcDispatchHasMemory` 过滤报错与空命中状态避免误擦未加载记忆的 `run_code` 输出，同时对截断/不可解析 spill 载荷维持 fail-closed。
+- **超窗重试 Fail-Closed 与跨轮遗忘防复活加固**：`dsh-continuity/src/continuity/privacy.js` 实现严格字面 `OMISSION_NOTE` 前缀唯一匹配与未核验 fail-closed（`{ neutral: true }`），并在 `groupTurns` 增加 `forgetFloor` 跨轮守卫，阻断 `seq < floor` 的非系统关联事件借跨轮分组复活。
+- **Windows CI 共享虚拟机耗时阈值容错修复**：为 `plugins/dsh-continuity/test/{layers,worker}.test.mjs` 中紧缩墙钟断言增加 `CI` 环境 `3×` 阈值倍率，消除共享虚拟机调度抖动引发的偶发超时误报。
+- **文档与版本同步**：同步更新 `README.md` 兼容矩阵、`docs/ARCHITECTURE.md` DSH 适配层说明，并将 `package.json` 版本号升至 `0.2.1`。
+
+---
+
 ## [0.2.0] - 2026-12
 
 ### 新增 / Added

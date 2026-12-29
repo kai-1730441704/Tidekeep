@@ -1,4 +1,4 @@
-import { service, replaceOp } from '../runtime.js';
+import { agentService, service, replaceOp } from '../runtime.js';
 import { messageText } from '../sanitizer.js';
 import { derive, eventAt } from './privacy.js';
 import { price } from './journal.js';
@@ -107,7 +107,7 @@ export const prunerMethods = {
     if (state.running || !eligible()) return false;
     state.running = true;
     const run = async () => {
-      const pruner = service(this.ctx, 'toolResultPruner');
+      const pruner = agentService(this.ctx, agent, 'toolResultPruner');
       if (!pruner?.pruneSession || !eligible()) return false;
       const burst = state.burst;
       let result;

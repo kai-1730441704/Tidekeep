@@ -22,6 +22,21 @@ export const COMPACTION_INSTRUCTION = [
   '- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.',
 ].join('\n');
 
+export const COMPACTION_INSTRUCTION_V041 = [
+  'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
+  '',
+  'Include:',
+  '- Current progress and key decisions made',
+  '- Important context, constraints, or user preferences',
+  '- What remains to be done (clear next steps)',
+  '- Any critical data, examples, or references needed to continue',
+  '',
+  'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
+].join('\n');
+
+const COMPACTION_INSTRUCTIONS = new Set([COMPACTION_INSTRUCTION, COMPACTION_INSTRUCTION_V041]);
+export const isCompactionInstruction = text => COMPACTION_INSTRUCTIONS.has(String(text ?? '').trim());
+
 const PREAMBLE = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.';
 const CHECKPOINT_PREAMBLE = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Do not acknowledge this checkpoint: respond to the messages that follow it, or, when none follow, continue the task from the next steps in <compacted-summary>.';
 const FRAME = '（以下是系统自动整理的近期手帐，仅作短期参考，以当前对话和记忆库为准）';

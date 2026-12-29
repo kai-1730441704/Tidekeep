@@ -11,6 +11,35 @@ const expired = '[memory result expired]';
 const PENDING_TTL_MS = 90_000;
 const COOLDOWN_MS = 900_000;
 const COOLDOWN_TURNS = 8;
+const emptySearchStatuses = new Set(['no_match', 'blocked', 'invalid_query', 'already_loaded', 'timeout', 'unavailable', 'limit_reached']);
+const isTextPart = b => b?.type === 'text' && typeof b.text === 'string';
+
+function memoryRows(data) {
+  return [...(Array.isArray(data?.evidence) ? data.evidence : []),
+    ...(Array.isArray(data?.coldMatches) ? data.coldMatches : [])];
+}
+
+// A dispatch records invocation, even when the search contributed nothing to run_code.
+function ptcDispatchHasMemory(data) {
+  if (data?.isError === true) return false;
+  const content = data?.content;
+  const text = Array.isArray(content) ? content.filter(isTextPart).map(b => b.text).join('') : content;
+  if (typeof text !== 'string' || !text) return true;
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return true; } // Spill policy can truncate a real result.
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+  if (parsed.status !== 'disabled' && !emptySearchStatuses.has(parsed.status)) return true;
+  return memoryRows(parsed).length > 0;
+}
+
+function ptcResultText(value) {
+  if (typeof value === 'string') return value;
+  try {
+    if (Array.isArray(value)) return value.map(b => isTextPart(b) ? b.text : JSON.stringify(b)).join('');
+    return JSON.stringify(value ?? '') ?? '';
+  } catch { return ''; }
+}
+
 function alreadyExpired(block) {
   if (block.type === 'text') return block.text === expired && Object.keys(block).length === 2;
   if (block.type !== 'tool-result' && block.role !== 'tool') return false;
@@ -76,6 +105,41 @@ function observeOutput(state, event) {
 export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExposure,createUserMessage,matchesPrivateKeyword,getWorker}) {
   const pending = new Map();
   const observed = new Map();
+  const ptcSessionRootCalls = new WeakMap();
+  const ptcMemoryRootCalls = new Map();
+  const ptcScannedSessions = new WeakSet();
+  function liveSession(sid) {
+    try {
+      const session = (ctx.get?.('sessions') ?? ctx.sessions)?.get?.(sid);
+      return session && typeof session === 'object' ? session : undefined;
+    } catch { return undefined; }
+  }
+  // Live sessions own their roots. Keep the same set in a bounded LRU for legacy hosts.
+  function ptcRoots(sid, session, create = false) {
+    let ids = ptcSessionRootCalls.get(session) ?? ptcMemoryRootCalls.get(sid);
+    if (!ids && !create) return;
+    ids ??= new Set();
+    if (session) ptcSessionRootCalls.set(session, ids);
+    ptcMemoryRootCalls.delete(sid);
+    ptcMemoryRootCalls.set(sid, ids);
+    if (ptcMemoryRootCalls.size > 128) {
+      const evictedSid = ptcMemoryRootCalls.keys().next().value;
+      ptcMemoryRootCalls.delete(evictedSid);
+      const evictedSession = liveSession(evictedSid);
+      if (evictedSession) ptcScannedSessions.delete(evictedSession);
+    }
+    return ids;
+  }
+  function rememberPtcRootCall(sid, rootCallId, session = liveSession(sid)) {
+    if (!sid || typeof rootCallId !== 'string' || !rootCallId) return;
+    const ids = ptcRoots(sid, session, true);
+    ids.add(rootCallId);
+    if (ids.size > 2048) ids.delete(ids.values().next().value);
+  }
+  function rememberPtcDispatch(sid, session, event) {
+    if (event?.type === 'tool/ptc-dispatch' && event.data?.name === 'dsh_memory_search'
+        && ptcDispatchHasMemory(event.data)) rememberPtcRootCall(sid, event.data.rootCallId, session);
+  }
   // The clock advances on human turns, including turns without retrieval.
   // Only successful adoption writes a memory ID.
   const delivered = new Map();
@@ -140,6 +204,9 @@ export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExp
     if (value.params == null) value = { ...value, params: {} };
     if (!Object.hasOwn(value, 'worker')) value = { ...value, worker: getWorker?.() };
     const sid = value.sessionId;
+    if (value.active && value.rootCallId && value.rootCallId !== value.toolCallId) {
+      rememberPtcRootCall(validatedSessionId(sid), value.rootCallId);
+    }
     const current = (pending.get(sid) || []).filter(x => x.fp === value.fp && x.until > Date.now());
     if (value.params.requestId && current.some(x => x.sent && x.params.requestId === value.params.requestId && x.toolCallId === value.toolCallId)) return;
     const list = current.filter(x => x.active || value.active);
@@ -149,6 +216,10 @@ export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExp
     if (pending.size > 128) pending.delete(pending.keys().next().value);
   }
   ctx.on('session/event', (session,e,replay) => {
+    if (e?.type === 'tool/ptc-dispatch') {
+      rememberPtcDispatch(validatedSessionId(session?.id), session, e);
+      return;
+    }
     if (!replay && e?.type === 'turn/end') {
       const sid = validatedSessionId(session?.id);
       const req = observed.get(sid)?.request ?? pending.get(sid)?.at(-1)?.turnRequest;
@@ -159,6 +230,12 @@ export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExp
       observed.delete(sid);
     }
   }, {global:true});
+  ctx.on('session/disposed', (session) => {
+    const sid = validatedSessionId(session?.id);
+    ptcSessionRootCalls.delete(session);
+    ptcScannedSessions.delete(session);
+    if (sid) ptcMemoryRootCalls.delete(sid);
+  }, { global: true });
   const enabled = () => config.enabled && !config.paused && !config.privateMode && !config.shadow;
   function restrict(sid, request) {
     pending.delete(sid);
@@ -190,12 +267,23 @@ export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExp
   ctx.on('llm/stream', (options,next) => {
     if (!Array.isArray(options?.messages)) return next();
     const sid = validatedSessionId(options.sessionId);
+    const session = sid && liveSession(sid);
+    if (session && !ptcScannedSessions.has(session)) {
+      try {
+        if (typeof session.snapshotEvents === 'function') {
+          for (const ev of session.snapshotEvents() || []) rememberPtcDispatch(sid, session, ev);
+          ptcScannedSessions.add(session);
+        }
+      } catch { /* Retry a failed snapshot on the next stream. */ }
+    }
+    const roots = sid && ptcRoots(sid, session);
     const {message:turn,index:turnIndex} = findLatestUserTurn(options.messages);
     const restricted = blocked(sid, turn);
     const allowed = (options.purpose ? [] : pending.get(sid) || []).filter(x => !options.signal?.aborted && !restricted && valid(x,sid,turn));
     const auto = allowed.find(x => !x.active);
     const adopted = [];
     const calls = new Set();
+    const ptcCalls = new Set();
     const retained = new Map();
     let changed = false;
     let historicalCleanup = true;
@@ -208,29 +296,73 @@ export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExp
         continue;
       }
       if (m.role === 'assistant' && Array.isArray(m.content)) {
-        for (const b of m.content) if (b.type==='tool-call' && (b.toolName ?? b.name)==='dsh_memory_search') {
+        for (const b of m.content) {
+          if (b.type !== 'tool-call') continue;
           // Desktop uses id on the call block and toolCallId on the result message.
+          const toolName = b.toolName ?? b.name;
           const id = b.id ?? b.toolCallId;
-          if (id!=null) calls.add(id);
+          if (id == null) continue;
+          if (toolName === 'dsh_memory_search') {
+            calls.add(id);
+          } else if (toolName === 'run_code'
+              && (roots?.has(id)
+                || allowed.some(x => x.active && x.rootCallId === id && x.rootCallId !== x.toolCallId))) {
+            ptcCalls.add(id);
+          }
         }
       }
       if (m.role === 'tool' || m.type === 'tool-result' || m.content?.some?.(b=>b.type==='tool-result')) {
+        const expireBlock = (b, callId) => {
+          historicalCleanup = false;
+          changed = true;
+          if (b.type === 'tool-result') {
+            const { output, result, content, text, evidence, coldMatches, ...meta } = b;
+            return { ...meta, ...(output !== undefined ? { output: { type: 'text', value: expired } } : { result: expired }) };
+          }
+          return b === m ? { role: m.role, toolCallId: callId, content: [{ type: 'text', text: expired }] } : { type: 'text', text: expired };
+        };
         const filter = b => {
           const callId = b.toolCallId ?? b.tool_call_id ?? m.toolCallId ?? m.tool_call_id;
           const name = b.toolName ?? b.name ?? m.toolName ?? m.name;
-          if ((name && name!=='dsh_memory_search') || alreadyExpired(b)) return b;
+          const isPtcMemory = callId != null && (!name || name === 'run_code')
+            && (ptcCalls.has(callId) || roots?.has(callId)
+              || allowed.some(x => x.active && x.rootCallId === callId && x.rootCallId !== x.toolCallId));
+          if ((name && name !== 'dsh_memory_search' && !isPtcMemory) || alreadyExpired(b)) return b;
           const payload = b.output ?? b.result ?? b.text ?? b.content;
           const value = payload?.value ?? payload;
+          if (isPtcMemory) {
+            const ptcHits = allowed.filter(x => x.active && index > turnIndex
+              && x.rootCallId === callId && x.rootCallId !== x.toolCallId
+              && ![b.turnId, m.turnId].some(id => id != null && String(id) !== String(x.params.turnId)));
+            if (ptcHits.length > 0) {
+              const serialized = ptcResultText(value);
+              for (const h of ptcHits) {
+                adopted.push(h);
+                if (h.bodies) {
+                  const kept = h.bodies.filter(body => typeof body?.text === 'string' && body.text
+                    && (serialized.includes(body.text) || serialized.includes(JSON.stringify(body.text).slice(1, -1))));
+                  const prev = retained.get(h);
+                  const nextMemIds = (h.ids || []).filter(id => kept.some(x => x.id === id));
+                  const nextArchiveIds = (h.archiveIds || []).filter(id => kept.some(x => x.archiveId === id));
+                  retained.set(h, {
+                    mem_ids: prev ? [...new Set([...prev.mem_ids, ...nextMemIds])] : nextMemIds,
+                    archive_ids: prev ? [...new Set([...prev.archive_ids, ...nextArchiveIds])] : nextArchiveIds,
+                  });
+                }
+              }
+              return b;
+            }
+            return expireBlock(b, callId);
+          }
           let data = value;
           if (typeof data==='string') {
             try { data=JSON.parse(data); } catch { data=null; }
           }
           const requestId = b.requestId ?? m.requestId;
           const resultId = data?.requestId;
-          const rows = [...(Array.isArray(data?.evidence)?data.evidence:[]),
-            ...(Array.isArray(data?.coldMatches)?data.coldMatches:[])];
+          const rows = memoryRows(data);
           if (data?.status === 'disabled' && Object.keys(data).length === 1) return b;
-          if (!rows.length && ['no_match','blocked','invalid_query','already_loaded','timeout','unavailable','limit_reached'].includes(data?.status)) return b;
+          if (!rows.length && emptySearchStatuses.has(data?.status)) return b;
           const hit = allowed.find(x=>{
             if (!x.active || index<=turnIndex || [b.turnId,m.turnId,data?.turnId]
                 .some(id=>id!=null && String(id)!==String(x.params.turnId))) return false;
@@ -257,13 +389,7 @@ export function createAdoption({ctx,runtimeConfig:config,counters,resolveMoodExp
             return b;
           }
           if (!name && !calls.has(callId) && !rows.length) return b;
-          historicalCleanup = false;
-          changed=true;
-          if (b.type==='tool-result') {
-            const {output,result,content,text,evidence,coldMatches,...meta} = b;
-            return {...meta,...(output!==undefined ? {output:{type:'text',value:expired}} : {result:expired})};
-          }
-          return b===m ? {role:m.role,toolCallId:callId,content:[{type:'text',text:expired}]} : {type:'text',text:expired};
+          return expireBlock(b, callId);
         };
         if (Array.isArray(m.content) && m.type !== 'tool-result') {
           let content;

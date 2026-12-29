@@ -2,10 +2,15 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { journal, prepareLoom, stripRecentMessages } from '../src/continuity/journal.js';
-import { maskCheckpoint, MASK } from '../src/continuity/privacy.js';
+import {
+  COMPACTION_INSTRUCTION, COMPACTION_INSTRUCTION_V041, isCompactionInstruction, journal, prepareLoom, stripRecentMessages,
+} from '../src/continuity/journal.js';
+import { evidenceContext } from '../src/continuity/evidence.js';
+import { maskCheckpoint, MASK, publicSlice } from '../src/continuity/privacy.js';
 import { OVERFLOW } from '../src/continuity/rules.js';
-import { fixture, message, temporaryDirectory } from './fixtures.mjs';
+import { agentService } from '../src/runtime.js';
+import { measurePressure } from '../src/thresholds.js';
+import { fixture, message, response, temporaryDirectory } from './fixtures.mjs';
 
 test('both overflow hooks prepend globally, delegate once and share one hard flush per request', async t => {
   const { hooks, tools, makeSession, waterfall, plugin } = await fixture(t);
@@ -491,4 +496,410 @@ test('stripRecentMessages resists spoofed summaries, note smuggling and preserve
     assert.doesNotMatch(masked[0].text, /supersecret123|§ops:|decoy|fake|recent-messages/i);
     assert.equal(mask(masked), masked);
   }
+});
+
+test('COMPACTION_INSTRUCTION_V041 and legacy instruction both trigger Loom journal and llm/stream prepends globally', async t => {
+  const { api, ctx, hooks, makeSession, plugin, waterfall } = await fixture(t);
+  assert.deepEqual(hooks.get('llm/stream')[0].options, { prepend: true, global: true });
+  assert.equal(isCompactionInstruction(COMPACTION_INSTRUCTION), true);
+  assert.equal(isCompactionInstruction(COMPACTION_INSTRUCTION_V041), true);
+  assert.equal(isCompactionInstruction('Summarize this conversation.'), false);
+
+  for (const [id, instruction] of [['v040', COMPACTION_INSTRUCTION], ['v041', COMPACTION_INSTRUCTION_V041]]) {
+    const s = makeSession(`compat-${id}`);
+    await s.created();
+    let sent;
+    ctx.get('llm').stream = request => waterfall('llm/stream', request, () => {
+      sent = request.messages;
+      return response([
+        { type: 'text-delta', index: 0, text: '【此刻】继续核对版本适配进展。' },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ]);
+    });
+    const chunks = await Array.fromAsync(ctx.get('llm').stream(s.options([
+      message('user', '今天先核对一下新版本的接口变化。'.repeat(160)),
+      message('user', instruction),
+    ], { purpose: 'compaction' })));
+    assert.match(sent.at(-1).content[0].text, /对话手帐[\s\S]*§ops:/u);
+    assert.match(chunks.map(c => c.text ?? '').join(''), /近期手帐[\s\S]*【此刻】继续核对版本适配进展。/u);
+    assert.equal(plugin.compactions.get(s.session).journalApplied, true);
+    assert.equal(api.getDiagnostics(s.session.id).fallbackReason, null);
+  }
+
+  const mismatch = makeSession('compat-mismatch');
+  await mismatch.created();
+  ctx.get('llm').stream = request => waterfall('llm/stream', request, () => response([
+    { type: 'text-delta', index: 0, text: 'plain summary' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]));
+  await Array.fromAsync(ctx.get('llm').stream(mismatch.options([
+    message('user', '普通消息'),
+    message('user', 'Unrecognized compaction directive.'),
+  ], { purpose: 'compaction' })));
+  assert.equal(plugin.compactions.get(mismatch.session).journalApplied, false);
+  assert.equal(api.getDiagnostics('compat-mismatch').fallbackReason, 'instruction-mismatch');
+});
+
+test('agentPresets.serviceFor resolves preset-isolated compaction and toolResultPruner with root fallback', async t => {
+  let now = Date.UTC(2026, 6, 1);
+  const { api, ctx, makeSession, setTokens, waterfall } = await fixture(t, { idleToolPruneEnabled: true }, { now: () => now });
+  const s = makeSession('preset-session');
+  s.agent.status = 'idle';
+  s.agent.runMaintenance = async fn => fn();
+  await s.created();
+  setTokens(10_000);
+
+  const huge = 'X'.repeat(36_000);
+  const toolEv = s.append('tool/result', {
+    message: { role: 'tool', toolCallId: 'preset-c1', content: [{ type: 'text', text: huge }] },
+  });
+  s.session.surface.nodes = [toolEv.seq];
+
+  let presetPruned = 0;
+  const presetCompaction = {
+    [Symbol.for('cordis.original')]: { config: { minSummaryTokens: 500, headroomTokens: 20_000, thresholdRatio: 0.85 } },
+  };
+  const presetPruner = {
+    async pruneSession(session) {
+      presetPruned++;
+      session.events[toolEv.seq].data.pruned = true;
+      return { pruned: [toolEv.seq], charsRemoved: 30_840 };
+    },
+  };
+  ctx.provide('agentPresets', {
+    serviceFor(agent, key) {
+      if (agent !== s.agent) return undefined;
+      if (key === 'compaction') return presetCompaction;
+      if (key === 'toolResultPruner') return presetPruner;
+    },
+  });
+
+  assert.equal(ctx.get('compaction'), undefined);
+  assert.equal(ctx.get('toolResultPruner'), undefined);
+  assert.equal(await waterfall('agent/pre-step', { agent: s.agent }, () => 'next'), 'next');
+  assert.equal(api.getDiagnostics('preset-session').thresholds.headroomTokens, 20_000);
+  assert.equal(api.getDiagnostics('preset-session').thresholds.thresholdRatio, 0.85);
+  assert.equal(api.getDiagnostics('preset-session').thresholds.reservedCompletionTokens, 0);
+
+  now += 3_600_000;
+  assert.equal(await api.maybeIdlePrune(s.session), true);
+  assert.equal(presetPruned, 1);
+
+  // Legacy host without agentPresets (or preset miss) falls back to root services.
+  const legacy = await fixture(t, { idleToolPruneEnabled: true }, { now: () => now });
+  const ls = legacy.makeSession('root-session');
+  ls.agent.status = 'idle';
+  ls.agent.runMaintenance = async fn => fn();
+  await ls.created();
+  legacy.setTokens(10_000);
+  const rootEv = ls.append('tool/result', {
+    message: { role: 'tool', toolCallId: 'root-c1', content: [{ type: 'text', text: huge }] },
+  });
+  ls.session.surface.nodes = [rootEv.seq];
+  let rootPruned = 0;
+  const rootCompaction = { config: { headroomTokens: 55_000, thresholdRatio: 0.75 } };
+  const rootPruner = {
+    async pruneSession(session) {
+      rootPruned++;
+      session.events[rootEv.seq].data.pruned = true;
+      return { pruned: [rootEv.seq], charsRemoved: 30_840 };
+    },
+  };
+  legacy.ctx.provide('compaction', rootCompaction);
+  legacy.ctx.provide('toolResultPruner', rootPruner);
+  assert.equal(agentService(legacy.ctx, ls.agent, 'compaction'), rootCompaction);
+  assert.equal(agentService(legacy.ctx, ls.agent, 'toolResultPruner'), rootPruner);
+  assert.equal(await legacy.waterfall('agent/pre-step', { agent: ls.agent }, () => 'next'), 'next');
+  assert.equal(legacy.api.getDiagnostics('root-session').thresholds.headroomTokens, 55_000);
+  assert.equal(legacy.api.getDiagnostics('root-session').thresholds.thresholdRatio, 0.75);
+  now += 3_600_000;
+  assert.equal(await legacy.api.maybeIdlePrune(ls.session), true);
+  assert.equal(rootPruned, 1);
+});
+
+test('agentService falls back to the root when a preset lookup requires agent.ctx', () => {
+  const ctx = {
+    agentPresets: { serviceFor: (agent, key) => agent.ctx.get(key) },
+    compaction: { config: {} },
+  };
+  assert.equal(agentService(ctx, {}, 'compaction'), ctx.compaction);
+});
+
+test('partial compaction overrides retain the v4 host policy without agentPresets', async t => {
+  const { api, ctx, makeSession, setTokens, waterfall } = await fixture(t, { compaction: { thresholdRatio: 0.85 } });
+  const s = makeSession('partial-compaction');
+  await s.created();
+  setTokens(10_000);
+  ctx.provide('compaction', { config: { quoteBeforeSummary: false, headroomTokens: 40_000, thresholdRatio: 0.95 } });
+  await waterfall('agent/pre-step', { agent: s.agent }, () => 'next');
+  const budget = api.getDiagnostics(s.session.id).thresholds;
+  assert.equal(budget.thresholdRatio, 0.85);
+  assert.equal(budget.headroomTokens, 40_000);
+  assert.equal(budget.reservedCompletionTokens, 0);
+});
+
+test('measurePressure uses v4 budget without reservedCompletionTokens and keeps v3 formula intact', async () => {
+  const makeInputs = ({ contextWindow, defaultMaxTokens, maxTokens }) => ({
+    agent: {
+      session: { requestHeader: () => ({ config: { provider: 'p', model: 'm', ...(maxTokens != null && { maxTokens }) } }) },
+      options: { provider: 'p', model: 'm' },
+    },
+    tokenMeter: { measure: () => ({ totalTokens: 12_000 }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow }, defaultMaxTokens }) },
+  });
+
+  // Small window where defaultMaxTokens >= contextWindow - headroom (32_768 >= 64_000 - 32_768).
+  const small = makeInputs({ contextWindow: 64_000, defaultMaxTokens: 32_768, maxTokens: 32_768 });
+  for (const policy of [{ quoteBeforeSummary: false }, { includeFailedToolCalls: false },
+    { summaryToolResultLimits: {} }, { maxSummaryOmissions: 0 }]) {
+    const budget = await measurePressure({ ...small, policy });
+    assert.ok(budget, JSON.stringify(policy));
+    assert.equal(budget.reservedCompletionTokens, 0);
+    assert.equal(budget.thresholdRatio, 0.90);
+    assert.equal(budget.headroomTokens, 32_768);
+    assert.equal(budget.messageBudget, 64_000);
+    assert.equal(budget.pressureBudget, 31_232);
+    assert.equal(budget.thresholdTokens, 31_232);
+  }
+  assert.equal(await measurePressure({ ...small, policy: {} }), undefined);
+
+  // Large window with v4 defaults and modelPolicy override.
+  const large = makeInputs({ contextWindow: 1_000_000, defaultMaxTokens: 64_000, maxTokens: 64_000 });
+  const v4Large = await measurePressure({ ...large, v4Host: true });
+  assert.equal(v4Large.reservedCompletionTokens, 0);
+  assert.equal(v4Large.thresholdRatio, 0.90);
+  assert.equal(v4Large.headroomTokens, 32_768);
+  assert.equal(v4Large.thresholdTokens, 900_000);
+  const v4Override = await measurePressure({
+    ...large,
+    policy: { quoteBeforeSummary: true, modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.85, headroomTokens: 40_000 }] },
+  });
+  assert.equal(v4Override.reservedCompletionTokens, 0);
+  assert.equal(v4Override.thresholdRatio, 0.85);
+  assert.equal(v4Override.headroomTokens, 40_000);
+
+  // The tail and summary options shipped in 0.3.0-rc.4/rc.5.
+  const legacy = makeInputs({ contextWindow: 200_000, defaultMaxTokens: 32_000, maxTokens: 40_000 });
+  for (const policy of [{}, { retainTail: false, quoteTokens: 32_768, minSummaryTokens: 16_384 }]) {
+    const v3 = await measurePressure({ ...legacy, policy });
+    assert.equal(v3.reservedCompletionTokens, 40_000);
+    assert.equal(v3.thresholdRatio, 0.80);
+    assert.equal(v3.headroomTokens, 65_536);
+    assert.equal(v3.messageBudget, 160_000);
+    assert.equal(v3.pressureBudget, 94_464);
+    assert.equal(v3.thresholdTokens, 94_464);
+  }
+});
+
+test('filterDerived strips PTC run_code calls that dispatched dsh_memory_search without dropping unrelated run_code', async t => {
+  const { plugin, makeSession } = await fixture(t);
+  const s = makeSession('ptc-filter');
+  await s.created();
+  const userEv = s.append('user/message', message('user', '查下记录再读下文件'));
+  const callMem = { type: 'tool-call', id: 'ptc-mem', name: 'run_code', arguments: '{"code":"search()"}' };
+  const callClean = { type: 'tool-call', id: 'ptc-clean', name: 'run_code', arguments: '{"code":"read()"}' };
+  const asstMixed = s.append('assistant/message', {
+    message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '正在执行脚本' }, callMem, callClean] },
+  });
+  s.append('tool/ptc-dispatch', { name: 'dsh_memory_search', rootCallId: 'ptc-mem' });
+  s.append('tool/ptc-dispatch', { name: 'read_file', rootCallId: 'ptc-clean' });
+  const resMem = s.append('tool/result', {
+    message: { role: 'tool', toolCallId: 'ptc-mem', content: [{ type: 'text', text: 'RECALLED_MEMORY_SECRET' }],
+      source: { kind: 'tool-result', callId: 'ptc-mem' } },
+  });
+  const resClean = s.append('tool/result', {
+    message: { role: 'tool', toolCallId: 'ptc-clean', content: [{ type: 'text', text: 'PUBLIC_FILE_RESULT' }],
+      source: { kind: 'tool-result', callId: 'ptc-clean' } },
+  });
+  const callOnlyMem = { type: 'tool-call', id: 'ptc-mem-only', name: 'run_code', arguments: '{"code":"search2()"}' };
+  const asstOnlyMem = s.append('assistant/message', {
+    message: { role: 'assistant', source: { kind: 'model' }, content: [callOnlyMem] },
+  });
+  // Aborted dispatch has no completion event.
+  s.append('tool/ptc-dispatch-start', { name: 'dsh_memory_search', rootCallId: 'ptc-mem-only' });
+  const resOnlyMem = s.append('tool/result', {
+    message: { role: 'tool', toolCallId: 'ptc-mem-only', content: [{ type: 'text', text: 'SECOND_MEMORY_SECRET' }],
+      source: { kind: 'tool-result', callId: 'ptc-mem-only' } },
+  });
+  const doneEv = s.append('assistant/message', { message: message('assistant', '全部完成') });
+
+  const surfaceEvents = [userEv, asstMixed, resMem, resClean, asstOnlyMem, resOnlyMem, doneEv];
+  s.session.surface.nodes = surfaceEvents.map(e => e.seq);
+  const region = surfaceEvents.map(e => e.data.message ?? e.data);
+  const policy = plugin.exposure(s.session.id);
+
+  // Without forget/revocation, valid PTC memory calls stay intact.
+  const fresh = publicSlice(plugin, s.session, region, null, false, policy);
+  assert.equal(fresh.changed, false);
+  assert.match(JSON.stringify(fresh.kept), /RECALLED_MEMORY_SECRET/);
+  assert.match(JSON.stringify(fresh.kept), /SECOND_MEMORY_SECRET/);
+  assert.match(JSON.stringify(fresh.kept), /PUBLIC_FILE_RESULT/);
+
+  // After forget/revocation (stale = true), only dsh_memory_search PTC rootCallIds are stripped.
+  const purged = publicSlice(plugin, s.session, region, null, true, policy);
+  assert.ok(purged.kept && purged.changed);
+  const serialized = JSON.stringify(purged.kept);
+  assert.doesNotMatch(serialized, /ptc-mem|RECALLED_MEMORY_SECRET|SECOND_MEMORY_SECRET/);
+  assert.match(serialized, /ptc-clean/);
+  assert.match(serialized, /PUBLIC_FILE_RESULT/);
+  assert.match(serialized, /正在执行脚本/);
+  assert.match(serialized, /全部完成/);
+});
+
+const omissionText = '[... earlier messages omitted ...]';
+const omission = { role: 'user', content: [{ type: 'text', text: omissionText }] };
+
+test('matchPrefix and publicSlice support literal OMISSION_NOTE with user evidence and fail closed on tampering', async t => {
+  const { plugin, makeSession } = await fixture(t);
+  const s = makeSession('omission-compat');
+  await s.created();
+  const sysEv = s.append('system/message', message('system', 'System prompt'));
+  s.append('turn/start', { turn: 1 });
+  const oldU = s.append('user/message', message('user', '更早的一轮对话'));
+  const oldA = s.append('assistant/message', { message: message('assistant', '更早的一轮答复') });
+  s.append('turn/end', { turn: 1 });
+  s.append('turn/start', { turn: 2 });
+  const secU = s.append('user/message', message('user', '这是需要隔离的私密内容'), { restricted: true });
+  const secA = s.append('assistant/message', { message: message('assistant', '私密答复') });
+  s.append('turn/end', { turn: 2 });
+  s.append('turn/start', { turn: 3 });
+  const pubU = s.append('user/message', message('user', '周六下午去图书馆看书'));
+  const pubA = s.append('assistant/message', { message: message('assistant', '好呀，周六见') });
+  s.append('turn/end', { turn: 3 });
+
+  s.session.surface.nodes = [sysEv, oldU, oldA, secU, secA, pubU, pubA].map(e => e.seq);
+  const policy = plugin.exposure(s.session.id);
+  const region = [omission, secU.data, secA.data.message, pubU.data, pubA.data.message];
+
+  const view = publicSlice(plugin, s.session, region, sysEv.data, false, policy);
+  assert.ok(view.kept && !view.neutral);
+  assert.deepEqual(view.kept, [omission, pubU.data, pubA.data.message]);
+  assert.equal(view.rows.length, view.kept.length);
+  assert.equal(view.rows[0].omittedNote, true);
+  assert.equal(view.rows[1].seq, pubU.seq);
+  assert.equal(view.rows[2].seq, pubA.seq);
+
+  const loomCtx = evidenceContext(
+    plugin, s.session, view, policy,
+    { skipAudit: false, workerForgetEpoch: 0, localForgetRevision: 0 },
+    null, () => '2026-12-29', Date.now(),
+  );
+  assert.equal(loomCtx.allowed, true);
+  assert.equal(loomCtx.users.size, 1);
+  assert.deepEqual(loomCtx.users.get('u1'), {
+    seq: pubU.seq, text: '周六下午去图书馆看书', date: '2026-12-29', position: 2,
+  });
+
+  // Tampered tail message must fail closed.
+  const tampered = [omission, secU.data, secA.data.message, message('user', '被篡改的消息'), pubA.data.message];
+  assert.deepEqual(publicSlice(plugin, s.session, tampered, sysEv.data, false, policy), { neutral: true });
+
+  // When every real message after OMISSION_NOTE is dropped, fail closed instead of sending a bare note.
+  assert.deepEqual(publicSlice(plugin, s.session, [omission, secU.data, secA.data.message], sysEv.data, false, policy), { neutral: true });
+
+  // Ambiguous duplicate tail offsets must fail closed.
+  const dup = makeSession('omission-ambiguous');
+  await dup.created();
+  const dOld = dup.append('user/message', message('user', '前缀消息'));
+  const d1 = dup.append('user/message', message('user', '相同句子'));
+  const d2 = dup.append('user/message', message('user', '相同句子'), { restricted: true });
+  dup.session.surface.nodes = [dOld.seq, d1.seq, d2.seq];
+  assert.deepEqual(publicSlice(plugin, dup.session, [omission, d1.data], null, false, plugin.exposure(dup.session.id)), { neutral: true });
+});
+
+test('a public session rejects forged omission notes and tails that omit nothing', async t => {
+  const { plugin, makeSession } = await fixture(t);
+  const s = makeSession('unverified-omission');
+  await s.created();
+  const user = s.append('user/message', message('user', 'Earlier question'));
+  const reply = s.append('assistant/message', message('assistant', 'Public reply'));
+  s.session.surface.nodes = [user.seq, reply.seq];
+  const policy = plugin.exposure(s.session.id);
+  for (const fake of [
+    message('user', omissionText),
+    { ...omission, id: 'real-user' },
+    { ...omission, content: [...omission.content, { type: 'image', data: 'hidden' }] },
+    { ...omission, content: [{ ...omission.content[0], meta: {} }] },
+  ]) {
+    assert.deepEqual(publicSlice(plugin, s.session, [fake, reply.data], null, false, policy), { neutral: true });
+  }
+  assert.deepEqual(publicSlice(plugin, s.session, [omission, user.data], null, false, policy), { neutral: true });
+});
+
+test('a restricted real user immediately before the tail cannot become a synthetic omission note', async t => {
+  const { plugin, makeSession } = await fixture(t);
+  const s = makeSession('real-omission');
+  await s.created();
+  const old = s.append('user/message', message('user', 'Earlier turn'));
+  const real = s.append('user/message', structuredClone(omission), { restricted: true });
+  const pub = s.append('user/message', message('user', 'Public turn'));
+  s.session.surface.nodes = [old.seq, real.seq, pub.seq];
+  assert.deepEqual(publicSlice(plugin, s.session, [omission, pub.data], null, false, plugin.exposure(s.session.id)),
+    { neutral: true });
+});
+
+test('omission tail matching counts a restricted duplicate at offset zero', async t => {
+  const { plugin, makeSession } = await fixture(t);
+  const s = makeSession('duplicate-at-zero');
+  await s.created();
+  const first = s.append('user/message', message('user', 'Same text'), { restricted: true });
+  const second = s.append('user/message', message('user', 'Same text'));
+  s.session.surface.nodes = [first.seq, second.seq];
+  assert.deepEqual(publicSlice(plugin, s.session, [omission, second.data], null, false, plugin.exposure(s.session.id)),
+    { neutral: true });
+});
+
+test('a mid-turn omission drops the reply to a user below the forget floor and keeps the next turn', async t => {
+  const { plugin, makeSession } = await fixture(t);
+  const s = makeSession('mid-turn-omission');
+  await s.created();
+  const sys = s.append('system/message', message('system', 'System prompt'));
+  s.append('turn/start', { turn: 1 });
+  const oldU = s.append('user/message', message('user', 'Forgotten question'));
+  const oldA = s.append('assistant/message', message('assistant', 'Forgotten reply'));
+  s.append('turn/end', { turn: 1 });
+  s.append('turn/start', { turn: 2 });
+  const pubU = s.append('user/message', message('user', 'Public question'));
+  const pubA = s.append('assistant/message', message('assistant', 'Public reply'));
+  s.append('turn/end', { turn: 2 });
+  s.session.surface.nodes = [sys, oldU, oldA, pubU, pubA].map(e => e.seq);
+  plugin.forgetFloors.set(s.session.id, oldA.seq);
+  const note = { role: 'user', content: omissionText };
+  const region = [note, oldA.data, pubU.data, pubA.data];
+  const view = publicSlice(plugin, s.session, region, sys.data, false, plugin.exposure(s.session.id));
+  assert.deepEqual(view.kept, [note, pubU.data, pubA.data]);
+  assert.deepEqual(view.positions, [0, 2, 3]);
+  assert.equal(view.rows[0].omittedNote, true);
+});
+
+test('requestFinish triggers overflow hard flush for max-tokens with maxTokens and ignores plain max-tokens', async t => {
+  const { makeSession, plugin, waterfall } = await fixture(t);
+  const { agent, created, session } = makeSession('max-tokens-overflow');
+  await created();
+  const flush = t.mock.method(plugin, 'flush', async () => {});
+
+  const signal = new AbortController().signal;
+  let calls = 0;
+  assert.equal(
+    await waterfall('agent/request-finish', { agent, signal, reason: { kind: 'max-tokens', maxTokens: 128000 } }, () => ++calls),
+    1,
+  );
+  assert.equal(calls, 1);
+  assert.equal(flush.mock.callCount(), 1);
+  assert.deepEqual(flush.mock.calls[0].arguments.slice(1), ['hard', 'context_overflow']);
+  assert.equal(plugin.live.get(session.id).overflowRecovery, true);
+
+  // Deduplicates with agent/request-error on the same request signal.
+  assert.equal(
+    await waterfall('agent/request-error', { agent, signal, failure: { code: OVERFLOW } }, () => ++calls),
+    2,
+  );
+  assert.equal(flush.mock.callCount(), 1);
+
+  // Ordinary max-tokens without maxTokens does not trigger overflow hard flush.
+  assert.equal(
+    await waterfall('agent/request-finish', { agent, reason: { kind: 'max-tokens' } }, () => ++calls),
+    3,
+  );
+  assert.equal(flush.mock.callCount(), 1);
 });

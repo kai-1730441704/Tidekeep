@@ -163,7 +163,7 @@ class Continuity {
       ? Promise.resolve(this.dependencies)
       : runtimeModule('@deepseek-ai/dsh-llm', this.config.runtimeDir);
     this.install(['llm', 'sessions'], (ctx) =>
-      ctx.on('llm/stream', (options, next) => this.stream(ctx, options, next), { prepend: true }));
+      ctx.on('llm/stream', (options, next) => this.stream(ctx, options, next), PREPEND));
     this.install(['tools'], (ctx) => {
       const tools = this.dependencies.defineTool ? Promise.resolve(this.dependencies)
         : runtimeModule('@deepseek-ai/dsh-tools', this.config.runtimeDir);

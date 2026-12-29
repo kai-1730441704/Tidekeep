@@ -1,6 +1,6 @@
 import { canDisclose, legacyDesktopScope, matchesScope } from './exposure.js';
 import { deferPrivacy, forgetVector } from './privacy.js';
-import { localWorkingState, prefixStamp, publicWorkingState, rawService, service } from '../runtime.js';
+import { agentService, localWorkingState, prefixStamp, publicWorkingState, rawService, service } from '../runtime.js';
 import { measurePressure } from '../thresholds.js';
 import { OVERFLOW, hardFlushDeadline, untilAborted } from './rules.js';
 
@@ -98,9 +98,11 @@ export const checkpointMethods = {
     const record = this.guard(session.id, () => this.record(session));
     let timer;
     if (record && !deadline.aborted) try {
-      const policy = this.config.compaction ?? rawService(service(this.ctx, 'compaction'))?.config;
+      const hostPolicy = rawService(agentService(this.ctx, agent, 'compaction'))?.config;
+      const policy = this.config.compaction ? { ...hostPolicy, ...this.config.compaction } : hostPolicy;
       const pressure = await untilAborted(Promise.race([
-        measurePressure({ agent, signal, tokenMeter: service(this.ctx, 'tokenMeter'), llm: service(this.ctx, 'llm'), policy }),
+        measurePressure({ agent, signal, tokenMeter: service(this.ctx, 'tokenMeter'), llm: service(this.ctx, 'llm'),
+          policy, v4Host: Boolean(service(this.ctx, 'agentPresets')) }),
         new Promise((resolve) => { timer = setTimeout(resolve, 100); }),
       ]), deadline);
       clearTimeout(timer);
@@ -130,6 +132,9 @@ export const checkpointMethods = {
   },
 
   async requestFinish({ agent, reason, signal } = {}, next) {
+    if (reason?.kind === 'max-tokens' && reason?.maxTokens !== undefined) {
+      return await this.requestError({ agent, failure: { code: OVERFLOW }, signal }, next, 'finish');
+    }
     if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return await next();
     return await this.requestError({ agent, failure: reason.failure, signal }, next, 'finish');
   },
