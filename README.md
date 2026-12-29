@@ -1,6 +1,8 @@
-# dsh-local-memory
+# Tidekeep（潮汐记忆）
 
 **让 AI 跨对话找回项目上下文与长期记忆** — 面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 的本地优先记忆与上下文连续性套件。
+
+> **为什么叫 Tidekeep？** *Tide*（潮汐）+ *Keep*（留存 / 守望）。对话如潮水有涨有落：日常寒暄与过期噪点随退潮自然散去，真正重要的个人习惯与项目约定则长久留在岸上——用时顺手递回手边，想忘时也能彻底抹净不留残影。
 
 - **解决什么问题**：新开会话或长对话压缩后，AI 容易忘记之前敲定的偏好、代码规范与项目背景；单纯向量拼接又容易在日常闲聊时误塞旧话串台。
 - **适合谁**：使用 DSH 进行日常陪伴对话或长期工程开发的用户，以及需要复用本地记忆底座的插件或框架开发者。
@@ -9,7 +11,7 @@
 
 > **示例**：周一在会话 A 写下约定“本仓库默认用 `pnpm` 构建，改表前必须先建迁移脚本”（可通过面板新增、显式规则快轨或对话提纯写入本地 `mem_v2.sqlite`）。周三新开会话 B 问“给订单表加字段并跑构建怎么改”时，系统自动检出该约定并注入上下文，AI 直接按迁移脚本与 `pnpm` 流程作答，无需重复交代。
 
-> **English Summary**: Local-first memory & continuity suite for [DSH](https://github.com/deepseek-ai): 3 Cordis plugins + SQLite WAL/FTS5 full-text + dual-0.6B worker (~2.45 GiB VRAM `L0` GPU or CPU `L3` mode).
+> **English Summary**: **Tidekeep** is a local-first memory & continuity suite for [DSH](https://github.com/deepseek-ai): 3 Cordis plugins + SQLite WAL/FTS5 full-text + dual-0.6B worker (~2.45 GiB `L0` GPU or CPU `L3`).
 > Covers low false-positive (FPR) hybrid retrieval, write filtering/dedup, grounded compaction, KV-cache pruning, cascade erasure, and stdlib ops CLIs.
 
 导航：[模型](docs/MODELS.md) · [运维排错](docs/OPERATIONS.md) · [评测](docs/BENCHMARKS.md) · [架构与 0.4.x](docs/ARCHITECTURE.md) · [变更日志](CHANGELOG.md)
@@ -40,8 +42,8 @@
 ### 步骤 1：获取代码并安装依赖
 
 ```bash
-git clone https://github.com/kai-1730441704/dsh-local-memory.git
-cd dsh-local-memory
+git clone https://github.com/kai-1730441704/Tidekeep.git
+cd Tidekeep
 pip install -r requirements.txt   # Linux/macOS 可用 python3 -m pip
 ```
 

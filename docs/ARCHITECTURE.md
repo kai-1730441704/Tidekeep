@@ -1,6 +1,6 @@
-# 系统架构 / Architecture (`dsh-local-memory`)
+# 系统架构 / Architecture (`Tidekeep`)
 
-`dsh-local-memory` 是面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 的本地优先长期记忆与上下文连续性底座，兼顾日常陪伴对话与工程工作流。套件由三个可独立或协同挂载的 Cordis 插件（`dsh-memory-panel`、`dsh-auto-recall`、`dsh-continuity`）和一个独立的 Python SQLite WAL + 双 0.6B NDJSON JSON-RPC 2.0 Worker（`runtime/sandbox_v2/worker_v2.py`）组成。
+**Tidekeep** 是面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 的本地优先长期记忆与上下文连续性底座，兼顾日常陪伴对话与工程工作流。套件由三个可独立或协同挂载的 Cordis 插件（`dsh-memory-panel`、`dsh-auto-recall`、`dsh-continuity`）和一个独立的 Python SQLite WAL + 双 0.6B NDJSON JSON-RPC 2.0 Worker（`runtime/sandbox_v2/worker_v2.py`）组成。
 
 上层应用既可直接将其作为标准 DSH 记忆套件即插即用，重度一体化框架（如含私有社交/好感总线的多角色或 QQ 集成插件）也可通过 `dshMemoryWorker` / `dshAutoRecall` Cordis 服务或 stdio JSON-RPC 复用底层存储、混合检索、去重提纯、级联遗忘与压缩治理能力。
 

@@ -1,6 +1,6 @@
 # 本地双 0.6B 模型部署指南 / Local Dual-0.6B Models Setup
 
-`dsh-local-memory` 在完整神经检索模式（**`L0`**）下仅需两个轻量级 0.6B 本地模型，由 `runtime/sandbox_v2/model_supervisor.py` 统一托管进程生命周期与健康探测：
+**Tidekeep** 在完整神经检索模式（**`L0`**）下仅需两个轻量级 0.6B 本地模型，由 `runtime/sandbox_v2/model_supervisor.py` 统一托管进程生命周期与健康探测：
 
 | 角色 | 模型 | 托管运行时 | 精度 / 格式 | 典型显存增量（RTX 5080 实测） |
 | :--- | :--- | :--- | :--- | :--- |

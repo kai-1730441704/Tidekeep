@@ -1,6 +1,6 @@
 # 本地运维、排错与验证指南 / Local Operations, Troubleshooting & Verification
 
-本文档汇集 `dsh-local-memory` 的日常只读体检、在线原子热备与安全恢复、降级告警与脱敏 Trace、高频故障排查、卸载清理，以及开发者离线测试与面板构建命令。
+本文档汇集 **Tidekeep** 的日常只读体检、在线原子热备与安全恢复、降级告警与脱敏 Trace、高频故障排查、卸载清理，以及开发者离线测试与面板构建命令。
 
 ---
 

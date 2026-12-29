@@ -21,7 +21,7 @@
         # pythonBin: python3         # Linux / macOS 示例
 
         # 可选路径覆盖（留空时默认回退到仓库内 worker 与 ~/.dsh/memory）：
-        # workerScript: /abs/path/to/dsh-local-memory/runtime/sandbox_v2/worker_v2.py
+        # workerScript: /abs/path/to/Tidekeep/runtime/sandbox_v2/worker_v2.py
         # dbPath: /abs/path/to/dsh-memory/mem_v2.sqlite
         # hotDir: /abs/path/to/dsh-memory/runtime
 

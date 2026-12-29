@@ -1,6 +1,6 @@
 # 基准评测报告 / Reproducible Benchmarks
 
-本文档完整汇总 `dsh-local-memory` 在同一台本地机器上的全部可复现实测数据，所有原始 JSON 产物均已随仓库锁定：
+本文档完整汇总 **Tidekeep** 在同一台本地机器上的全部可复现实测数据，所有原始 JSON 产物均已随仓库锁定：
 
 - 硬件 A/B、5k 扩展延迟、200 条双语合成检索与抗误召回消融、30 例治理矩阵：[`benchmarks/results.json`](../benchmarks/results.json)
 - 官方 Snap Research LoCoMo-10 v3 全量检索与 Cat 5 对抗归因评测：[`benchmarks/locomo_results.json`](../benchmarks/locomo_results.json)
@@ -138,7 +138,7 @@ Cat 5 为刻意调换说话人或前提的不可回答问题，用于衡量后�
 
 下表汇总本套件与两类常见外部方案在部署架构与评测口径上的主要差异；如需端到端 QA（`J-score` / Token-F1）对比，可直接运行第 5 节的 `--qa-eval` 命令：
 
-| 对比维度 | 传统单功能 DSH 记忆插件（纯 FTS / 向量注入） | 云端多跳记忆框架（如 Mem0 / Zep / Letta 类云端管线） | **`dsh-local-memory`（本套件）** |
+| 对比维度 | 传统单功能 DSH 记忆插件（纯 FTS / 向量注入） | 云端多跳记忆框架（如 Mem0 / Zep / Letta 类云端管线） | **Tidekeep（本套件）** |
 | :--- | :--- | :--- | :--- |
 | **部署形态与隐私边界** | 本地简单文件/SQLite，通常缺乏墓碑防复活与隐私切片 | 常依赖外部向量/图数据库或写时频繁调用云端大模型抽取实体图谱 | **单机单文件 SQLite WAL + 本地双 0.6B**（~2.45 GiB VRAM 或零 GPU `L3`），私密内容不出本机 |
 | **检索与误召回治理** | 仅靠 Top-K 相似度，闲聊/词面重叠陷阱误召回高 | 侧重云端重抽取与图谱召回，端到端延迟与 API 成本较高 | **本地双路 C1 + 保形 `rr_margin` 弃权 + 宿主意图/证据门控**，合成难负例 FPR `0.00%` |

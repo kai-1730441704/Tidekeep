@@ -1,6 +1,6 @@
 # 变更日志 / Changelog
 
-记录 `dsh-local-memory` 各版本的关键变更。
+记录 **Tidekeep** 各版本的关键变更。
 
 ---
 
@@ -21,6 +21,7 @@
 - **超窗重试 Fail-Closed 与跨轮遗忘防复活加固**：`dsh-continuity/src/continuity/privacy.js` 实现严格字面 `OMISSION_NOTE` 前缀唯一匹配与未核验 fail-closed（`{ neutral: true }`），并在 `groupTurns` 增加 `forgetFloor` 跨轮守卫，阻断 `seq < floor` 的非系统关联事件借跨轮分组复活。
 - **Windows CI 共享虚拟机耗时阈值容错修复**：为 `plugins/dsh-continuity/test/{layers,worker}.test.mjs` 中紧缩墙钟断言增加 `CI` 环境 `3×` 阈值倍率，消除共享虚拟机调度抖动引发的偶发超时误报。
 - **文档与版本同步**：同步更新 `README.md` 兼容矩阵、`docs/ARCHITECTURE.md` DSH 适配层说明，并将 `package.json` 版本号升至 `0.2.1`。
+- **仓库与品牌更名**：项目及仓库更名为 **Tidekeep**（原 `dsh-local-memory`），三个 Cordis 插件包名（`dsh-memory-panel`、`dsh-auto-recall`、`dsh-continuity`）保持不变以兼容现有配置。
 
 ---
 
