@@ -16,5 +16,8 @@ export function estimateTokensFallback(text) {
 }
 
 export function estimateTokens(text) {
-  return hasExactQwenTokenizer() ? shared.estimateTokens(text) : estimateTokensFallback(text);
+  const raw = String(text ?? '');
+  if (!raw) return 0;
+  if (raw.length > MAX_BPE_INPUT_UNITS) return estimateQwenTokensUpper(raw);
+  return hasExactQwenTokenizer() ? shared.estimateTokens(raw) : estimateTokensFallback(raw);
 }

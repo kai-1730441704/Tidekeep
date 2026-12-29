@@ -11,7 +11,7 @@ export function temporaryDirectory(t, dispose = async () => {}) {
     try { await dispose(); } finally {
       const subpath = relative(testDir, dir);
       assert.ok(subpath.startsWith('.continuity-test-') && !isAbsolute(subpath) && !subpath.includes('..'));
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
   return dir;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,7 @@ import { RECALL_CONTEXT_SOURCES } from '../../plugins/dsh-auto-recall/lib/conver
 import { findLatestUserTurn, fingerprint } from '../../plugins/dsh-auto-recall/lib/message.js';
 import { createTrace } from '../../plugins/dsh-auto-recall/lib/trace.js';
 import { commitPostAuthAdoption } from '../../plugins/dsh-auto-recall/lib/recall-commit.js';
+import { estimateTokens, MAX_BPE_INPUT_UNITS } from '../../plugins/dsh-auto-recall/lib/qwen-tokens.js';
 import { apply as applyAutoRecall } from '../../plugins/dsh-auto-recall/index.js';
 
 test('owner admission supports either authentication key and only releases the current binding', () => {
@@ -90,7 +91,7 @@ test('assistant reply event time takes precedence with legacy timestamp fallback
 test('noTrace keeps only structural values and never queues a disk write', async t => {
   const traceRing = [], runtimeConfig = {};
   const dir = await mkdtemp(join(tmpdir(), 'dsh-private-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const push = createTrace({ traceRing, counters: { traceSeq: 0 }, runtimeConfig, logPath: join(dir, 'trace') });
   const safe = { requestId: 'r', turnId: 't', gate: 'private_keyword', channel: 'web', level: 'L2',
     elapsedMs: 9, fallback: false, fallbackReason: null, embedFallback: 'timeout', rerankFallback: null,
@@ -113,7 +114,7 @@ test('noTrace keeps only structural values and never queues a disk write', async
 
 test('concurrent traces rotate in order, bound backups and scrub nested credentials before writing', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-rotation-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const logPath = join(dir, 'trace');
   const traceRing = [];
   const push = createTrace({ logPath, counters: { traceSeq: 0 }, traceRing, runtimeConfig: {}, maxBytes: 1 });
@@ -186,7 +187,7 @@ test('concurrent traces rotate in order, bound backups and scrub nested credenti
 
 test('trace scrub redacts sensitive field variants while preserving safe numeric and structural keys', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-scrub-fields-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const logPath = join(dir, 'trace.jsonl');
   const traceRing = [];
   const push = createTrace({ logPath, counters: { traceSeq: 0 }, traceRing, runtimeConfig: {} });
@@ -243,7 +244,7 @@ test('trace scrub redacts sensitive field variants while preserving safe numeric
 
 test('pre-step private_keyword skip does not attach turnId even when original text was observable', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-prestep-private-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const hooks = new Map();
   const ctx = {
     on: (name, fn) => hooks.set(name, fn),
@@ -266,7 +267,7 @@ test('pre-step private_keyword skip does not attach turnId even when original te
 
 test('private_keyword, privateMode and privateQuery enforce zero disk writes and omit private IDs/intent', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-private-nodisk-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const logPath = join(dir, 'trace.jsonl');
   const traceRing = [];
   const runtimeConfig = { privateMode: false, noTraceMode: false };
@@ -877,4 +878,77 @@ test('PTC run_code active recall lifecycle: adopt, confirm, expire on turn/forge
   assert.equal(staged.length, 1);
   assert.equal(staged[0].toolCallId, 'rc_9:ptc:1');
   assert.equal(staged[0].rootCallId, 'rc_9');
+});
+
+test('pre-step enforces HARD_TIMEOUT_MS deadline_exhausted without invoking worker.recall', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-deadline-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const hooks = new Map();
+  const requests = [];
+  const ctx = {
+    on: (name, fn) => hooks.set(name, fn),
+    dshMemoryWorker: {
+      getState: () => 'READY',
+      getForgetEpoch: () => 0,
+      isForgetFrozen: () => false,
+      async recall(params) {
+        requests.push(params);
+        return { items: [], forgetEpoch: 0 };
+      },
+    },
+  };
+  const recall = applyAutoRecall(ctx, {
+    enabled: true,
+    activeRecallEnabled: false,
+    hotDir: dir,
+    logPath: join(dir, 'trace.jsonl'),
+  });
+  const messages = [{
+    role: 'user',
+    source: { kind: 'user' },
+    id: 'deadline-turn-1',
+    content: '你记得我们之前的路由项目文档保存在哪里吗？',
+  }];
+  const session = { id: 'deadline-sess', deriveMessages: () => messages };
+  let nowCalls = 0;
+  // Step 0: pre-step entry t0 = 1000 (end = 1450).
+  // Step 1: executeReadOnlyRetrieval guardMs check at 1409 (1450 - 1409 - 36 = 5 <= 5 -> deadline_exhausted).
+  // Step 2+: recallTiming after deadline at 1455 (onTime = false -> gate: 'deadline').
+  const nowMock = t.mock.method(performance, 'now', () => {
+    const step = nowCalls++;
+    return step === 0 ? 1000 : step === 1 ? 1409 : 1455;
+  });
+  try {
+    await hooks.get('agent/pre-step')({ messages, session, decision: { messages } });
+  } finally {
+    nowMock.mock.restore();
+  }
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 0);
+  const trace = recall.getRecentTraces()[0];
+  assert.ok(trace, 'expected a deadline_exhausted trace entry');
+  assert.equal(trace.gate, 'deadline');
+  assert.equal(trace.fallback, true);
+  assert.equal(trace.fallbackReason, 'deadline_exhausted');
+});
+
+test('qwen-tokens estimateTokens fast-paths empty and oversized input without loading tokenizer.json', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-qwen-fastpath-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const sentinelPath = join(dir, 'tokenizer.json');
+  await writeFile(sentinelPath, '{}', 'utf8');
+  const prevPath = process.env.DSH_TOKENIZER_PATH;
+  const parseSpy = t.mock.method(JSON, 'parse');
+  try {
+    process.env.DSH_TOKENIZER_PATH = sentinelPath;
+    assert.equal(estimateTokens(''), 0);
+    assert.equal(estimateTokens(null), 0);
+    assert.equal(estimateTokens(undefined), 0);
+    assert.equal(estimateTokens('a'.repeat(MAX_BPE_INPUT_UNITS + 1)), MAX_BPE_INPUT_UNITS + 1);
+    assert.equal(parseSpy.mock.callCount(), 0, 'empty or oversized estimateTokens must not touch tokenizer.json');
+  } finally {
+    parseSpy.mock.restore();
+    if (prevPath === undefined) delete process.env.DSH_TOKENIZER_PATH;
+    else process.env.DSH_TOKENIZER_PATH = prevPath;
+  }
 });

@@ -157,7 +157,7 @@ test('dsh-auto-recall: stream-abort non-reinforcement and active tool registrati
     } catch { /* expected abort */ }
     assert.equal(confirms.length, 0);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -198,7 +198,12 @@ test('recall correlates worker, turn, active search and gated traces without log
   const step = async (id, content = 'Which Rust test runner do I prefer?') => {
     const messages = [{ role: 'user', source: { kind: 'user' }, id, content }];
     const session = { id: 'trace-session', deriveMessages: () => messages };
-    await events.get('agent/pre-step')({ messages, session, decision: { messages } });
+    const nowMock = t.mock.method(performance, 'now', () => 1000);
+    try {
+      await events.get('agent/pre-step')({ messages, session, decision: { messages } });
+    } finally {
+      nowMock.mock.restore();
+    }
     return { session };
   };
   const latest = () => api.getRecentTraces()[0];

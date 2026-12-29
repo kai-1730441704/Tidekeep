@@ -37,6 +37,9 @@ test('auto-recall interoperates with dshContinuity protected IDs, group restrict
     },
   };
   const recall = applyAutoRecall(ctx, { enabled: true, logRawText: true, hotDir: dir, logPath: join(dir, 'trace.jsonl') });
+  t.after(async () => {
+    for (const fn of events.get('dispose') ?? []) await fn();
+  });
   recall.updateRuntimeConfig({ defaultBudget: 500 });
 
   const noisy = message('user', 'EXCLUDE_RUNTIME_TEXT', { kind: 'runtime-context' });
@@ -44,17 +47,28 @@ test('auto-recall interoperates with dshContinuity protected IDs, group restrict
   const markers = ['continuity-restore', 'startup-brief', 'compact-alert']
     .map((name) => `<!-- dsh-memory:${name} EXCLUDE_MARKER_TEXT -->`).join('\n');
   const user = { ...message('user', question + '\n' + markers), id: 'msg-public-1' };
-  const runPreStep = (sessionId, messages, beforeReturn) => events.get('agent/pre-step')[0](
-    { sessionId, messages }, async () => {
-      beforeReturn?.();
-      return { kind: 'enter', messages };
-    });
+  const runPreStep = async (sessionId, messages, beforeReturn) => {
+    const nowMock = t.mock.method(performance, 'now', () => 1000);
+    try {
+      return await events.get('agent/pre-step')[0](
+        { sessionId, messages }, async () => {
+          beforeReturn?.();
+          return { kind: 'enter', messages };
+        });
+    } finally {
+      nowMock.mock.restore();
+    }
+  };
 
   await runPreStep('recovering', [noisy, user, noisy], () => {
     session.append('user/message', message('user', 'Summary of the previous work', { kind: 'compact-checkpoint' }), { replaced: true });
   });
   assert.equal(api.hasPendingCapsule('recovering'), true);
-  assert.equal(requests.length, 1);
+  assert.equal(
+    requests.length,
+    1,
+    `expected 1 recall request, got ${requests.length}; state=${JSON.stringify(recall.getRuntimeState())}; trace=${JSON.stringify(recall.getRecentTraces()[0] ?? null)}; protected=${JSON.stringify([...api.getProtectedMessageIds('recovering')])}; groupRestricted=${api.isGroupRestrictedTurn('recovering')}`,
+  );
   assert.equal(requests[0].query, question);
   assert.doesNotMatch(JSON.stringify(requests[0]), /EXCLUDE_RUNTIME_TEXT|EXCLUDE_MARKER_TEXT/);
 
@@ -76,8 +90,6 @@ test('auto-recall interoperates with dshContinuity protected IDs, group restrict
     readMessage: (msg) => msg.content[0].text, clean: (text) => text, isPrivate: () => false,
   }, { intentGate: true, focusedRecall: true });
   assert.doesNotMatch(JSON.stringify(plan), /EXCLUDE_RUNTIME_TEXT|EXCLUDE_MARKER_TEXT/);
-
-  for (const fn of events.get('dispose') ?? []) await fn();
 });
 
 test('dshAutoRecall allowPrivateRecall=false does not trip recallDenied or suppress public continuity, while privateMode and noTraceMode still shield', async (t) => {

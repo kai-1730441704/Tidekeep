@@ -90,7 +90,8 @@ test('overflow waits for the hard worker and both hard barriers fail open on hos
     if (abort) ctrl.abort();
     else worker.resolve();
     assert.equal(await pending, 'next');
-    assert.ok(performance.now() - start < 500 * (process.env.CI ? 3 : 1));
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 500 * (process.env.CI ? 3 : 1), `${id} barrier took ${elapsed.toFixed(1)} ms`);
     worker.resolve();
   }
 });

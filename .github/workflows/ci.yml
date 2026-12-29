@@ -48,7 +48,12 @@ jobs:
           python -m pytest tests/py/test_locomo_eval.py -k "dry_run_cost" -v
 
       - name: Run Node plugin test suites (panel, auto-recall, continuity)
-        run: node --test tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            node --test --test-concurrency=2 tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs
+          else
+            node --test tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs
+          fi
 
       - name: Run full-stack real-process E2E suite (3 plugins + worker_v2, CPU / L3 mode)
         env:

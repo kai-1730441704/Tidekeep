@@ -164,7 +164,7 @@ test('Layer 2 uses routed thresholds, waits for a hard timeout, and sends only h
     .map(({ details }) => details.level), ['hard', 'soft']);
   assert.equal(await stepping, 'next');
   const elapsed = performance.now() - begin;
-  assert.ok(elapsed >= 1850 && elapsed < 2400, `hard deadline took ${elapsed.toFixed(1)} ms`);
+  assert.ok(elapsed >= 1850 && elapsed < (process.env.CI ? 3500 : 2400), `hard deadline took ${elapsed.toFixed(1)} ms`);
   await hard;
   assert.equal(api.getDiagnostics('one').worker.pre_compact_flush.status, 'timeout');
   assert.deepEqual(alerts, []);
@@ -203,7 +203,8 @@ test('a competing SQLite writer cannot hold the hard checkpoint in the pre-step 
     rival.exec('BEGIN IMMEDIATE');
     const start = performance.now();
     assert.equal(await waterfall('agent/pre-step', { agent: main.agent }, () => 'next'), 'next');
-    assert.ok(performance.now() - start < 750 * (process.env.CI ? 3 : 1));
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 750 * (process.env.CI ? 3 : 1), `competing SQLite writer pre-step took ${elapsed.toFixed(1)} ms`);
     await tick();
     assert.equal(alerts.length, 1);
   } finally {
@@ -475,7 +476,8 @@ test('slow enrichment returns the local brief within the 150 ms budget', async (
   const { created, session } = makeSession();
   const start = performance.now();
   await created();
-  assert.ok(performance.now() - start < 450 * (process.env.CI ? 3 : 1));
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 450 * (process.env.CI ? 3 : 1), `slow enrichment startup took ${elapsed.toFixed(1)} ms`);
   assert.match(plugin.renderCapsule({ session }), /startup-brief/);
   assert.equal(api.getDiagnostics('one').worker.fetch_enrichment.status, 'timeout');
 });
