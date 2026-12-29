@@ -39,7 +39,7 @@
 | 原生 HF `transformers`（`AutoModelForCausalLM`，完整 151,936 行 `lm_head`，padding 批） | `59.58 ms` | `61.63 ms` | `1,502.9 MiB` | 标准 SDPA 基线 |
 | **`runtime/reranker_service.py`**（2 行裁剪 `lm_head` + 块对角打包 SDPA + TF32） | **`41.06 ms`** | **`52.81 ms`** | **`1,175.2 MiB`** | **P50 提速 1.45×**，**常态峰值降低 327.7 MiB (-21.8%)** |
 
-> **口径透明说明**：`reranker_service.py` 冷启动加载权重时会先读取一次完整检查点，随后立即将 `lm_head` 裁剪至 `[no, yes]` 2 行并释放其余 151,934 行；上表 `-327.7 MiB` 反映的是**常态推理峰值显存**（非冷加载瞬间峰值）。在 `bfloat16` + CUDA TF32 打包 SDPA 下，10 对评测样本的 `yes - no` margin 与原生 `transformers` 最大绝对偏差为 `0.25` logit 单位。
+> 注：`reranker_service.py` 加载权重后会立即将 `lm_head` 裁剪至 `[no, yes]` 2 行并释放其余 151,934 行，上表 `-327.7 MiB` 为常态推理峰值显存。在 `bfloat16` + CUDA TF32 打包 SDPA 下，10 对评测样本的 `yes - no` margin 与原生 `transformers` 最大绝对偏差为 `0.25` logit 单位。
 
 ### 1.3 不同语料规模下的端到端 `auto` 召回延迟（各 30 次查询，`budget=1200`）
 
@@ -91,9 +91,9 @@
 
 使用 Snap Research 公开长对话记忆基准 [`locomo10.json`](https://github.com/snap-research/locomo) 实测（[`benchmarks/run_locomo.py`](../benchmarks/run_locomo.py)）：
 
-- **严格口径声明**：`SCHEMA_VERSION = 3`、`strict_slot_parity = true`（每个返回槽位至多计分 1 个 `primary_dia_id`，绝不重复或前移凑分）、`nltk_porter`、`pipeline = "enriched"`、单对话回归门禁 `0` 处 `> 2.0pp`。
+- **评测口径**：`SCHEMA_VERSION = 3`、`strict_slot_parity = true`（每个返回槽位至多计分 1 个 `primary_dia_id`，按原始排序计分，不重复计入）、`nltk_porter`、`pipeline = "enriched"`、单对话回归门禁 `0` 处 `> 2.0pp`。
 - **数据集统计**：10 段长对话、272 个会话、5,882 条原始英文对话（含 1,226 条 BLIP 图片描述；其中 2 条原话 `"basic exercises"` / `"basic supplies"` 未作篡改，真实触发 HTTP Basic Auth 凭据守卫）、5,610 条 `turn_next` 邻接边；1,535 条带合法证据链的 Cat 1–4 问答（5 条原始数据缺/畸形证据）+ 446 条 Cat 5 对抗归因问答。
-- **零云端原则**：原始对话按真实 `session_date` 解析 UTC 时间戳并启用零 DDL 双时态锚定与短回复邻接引导，**全程零云端 LLM 提纯、零云端图谱抽取、零多轮宿主规划**，代表纯本地双 0.6B 检索底座的真实能力。
+- **零云端模式**：原始对话按真实 `session_date` 解析 UTC 时间戳并启用零 DDL 双时态锚定与短回复邻接引导，**全程零云端 LLM 提纯、零云端图谱抽取、零多轮宿主规划**，代表纯本地双 0.6B 检索底座的真实能力。
 
 ### 3.1 Cat 1–4 总体消融（`n = 1,535`，`purpose="active"`，`top_k=8`，`budget=2400`）
 
@@ -124,7 +124,7 @@
 > **严格留出集 `test8` 透明度**（对话 `2–9`，`n = 1,304` Cat 1–4 + `n = 375` Cat 5，核验于 commit `ec52e73`，单对话回归 `0` 处 `> 2.0pp`）：
 > `L0_dual_0.6b_c1` 取得 **`R@1 = 57.13%`**、**`R@3 = 73.54%`**、**`R@6 = 75.92%`**、**`R@8 = 76.53%`**、**`EvR@8 = 67.85%`**、**`MRR = 0.6489`**（其中 Multi-Hop `R@8 = 80.75%` / `EvR@8 = 49.64%`，Open-Domain `R@8 = 54.32%` / `EvR@8 = 40.03%`）；Cat 5 对抗归因 **`auto_recall_abstention_rate = 54.93%`**（`distractor_evidence_hit_at_3 = 13.60%`，`avg_items_returned = 0.667`）。
 
-### 3.3 Cat 5 对抗归因评测（`n = 446`，`purpose="auto"`，零类别作弊）
+### 3.3 Cat 5 对抗归因评测（`n = 446`，`purpose="auto"`，无类别提示）
 
 Cat 5 为刻意调换说话人或前提的不可回答问题，用于衡量后端在自动召回模式下主动弃权（不注入错误旧事）的能力：
 
@@ -136,7 +136,7 @@ Cat 5 为刻意调换说话人或前提的不可回答问题，用于衡量后�
 
 ### 3.4 与外部记忆/RAG 方案的架构与评测口径对比
 
-为坚持诚实与零虚标，下表**不拼凑未经同机复测的第三方榜单分数**，而是明确列出本套件与两类常见外部方案在架构部署与评测口径上的核心差异，并提供同口径端到端 QA 复测方式：
+下表汇总本套件与两类常见外部方案在部署架构与评测口径上的主要差异；如需端到端 QA（`J-score` / Token-F1）对比，可直接运行第 5 节的 `--qa-eval` 命令：
 
 | 对比维度 | 传统单功能 DSH 记忆插件（纯 FTS / 向量注入） | 云端多跳记忆框架（如 Mem0 / Zep / Letta 类云端管线） | **`dsh-local-memory`（本套件）** |
 | :--- | :--- | :--- | :--- |
@@ -153,10 +153,10 @@ Cat 5 为刻意调换说话人或前提的不可回答问题，用于衡量后�
 
 | 治理类别 | 通过 / 总数 | 覆盖要点 |
 | :--- | :---: | :--- |
-| 取代不复活 `supersession_non_resurrection` | `5 / 5` | 查旧值命中新后继、退役旧值绝不借尸还魂 |
+| 取代不复活 `supersession_non_resurrection` | `5 / 5` | 查旧值命中新后继、退役旧值不复活 |
 | 反幻觉提纯 `anti_hallucination_distill` | `5 / 5` | 拒绝否定反转、第三人称转述、悬空指代、虚构角色设定与凭据 |
 | 定向永久遗忘 `permanent_erasure` | `5 / 5` | 全表 + FTS + 向量 + 归档 + 队列级联清除，仅留 SHA-256 墓碑并阻断重入 |
-| 流式中断采纳安全 `stream_abort_safety` | `5 / 5` | 生成中断/报错绝不发送 `recall.confirm`，不强化半衰期 |
+| 流式中断采纳安全 `stream_abort_safety` | `5 / 5` | 生成中断/报错不发送 `recall.confirm`，不强化半衰期 |
 | 热层 CAS 与纠错不变量 `hot_layer_cas_and_invariant` | `5 / 5` | SHA-256 乐观锁、删除纠错规则需二次确认、`oplog.rollback` 精确回滚 |
 | 24 小时争议隔离与冷归档 `quarantine_and_cold_archive` | `5 / 5` | 争议条目进入隔离态不参与检索、冷归档过期清扫与确认后唤醒 |
 | **合计** | **`30 / 30 (100%)`** | 全部为确定性离线/本地验证用例 |

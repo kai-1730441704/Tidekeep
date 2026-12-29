@@ -73,19 +73,19 @@
 - `retrieval_models.py`：环回 embedding / reranker 适配器、向量打分与进程内预热缓存。
 - `retrieval_candidates.py`：多路候选召回融合、`turn_next` 短回复邻接、碎片拼接与输出塑形。
 - `retrieval_expand.py`：单次 GEMM 代数 PRF（含硬冲突说话人排斥 `HARD_ACTOR_CONFLICTS`）/阻尼正交残差/1 跳扩散、双 0.6B 非对称双语 facet 投影（`D_F = raw_mat @ F_d.T`, `P_intent`）与 DF 门控单跳桥接实体 `clean_fts` 探测。
-- `c1.py` / `c1_query.py` / `c1_passage.py` / `c1_select.py` / `c1_gate.py`：双路重排调度、零 I/O 意图指令路由（`strict_attr` / `partial_fact` / `clue`）、`dense_span` 与 `[Photo: ...]` 尾部保护、零 DDL 双时态锚定（`bitemporal.py`）、`16→32` Pass-2 扩展与 `HotPath` Pass-1 延迟隔离、自适应 `3→8` 子模覆盖 + Float32 MMR 选排、双机制保形 `rr_margin` 弃权与 `rr_evidence.premise_flags`、主动 `{actor, offset}` 分页与过滤零命中 `drop_filter` 提示。
+- `c1.py` / `c1_query.py` / `c1_passage.py` / `c1_select.py` / `c1_gate.py`：双路重排调度、零 I/O 意图指令路由（`strict_attr` / `partial_fact` / `clue`）、`dense_span` 与 `[Photo: ...]` 尾部保护、零 DDL 双时态锚定（`bitemporal.py`）、`16→32` Pass-2 扩展与 `HotPath` Pass-1 延迟隔离、自适应 `3→8` 子模覆盖 + Float32 MMR 选排、双机制保形 `rr_margin` 弃权与 `rr_evidence.premise_flags`、主动 `{source, section, actor, offset}` 过滤分页与过滤零命中 `drop_filter` 提示。
 
 **`v0.2.0` 索引感知 `retrieval_health` 降级机制（`worker_v2.py`, `retrieval_index.py`, `Toolbar.tsx`）**：
 - `worker_v2.py:handle_health_status` 同时汇总 `local_models` 与 `inspect_index_health(conn, expected_model_sig=...)`，输出紧凑的只读 `retrieval_health` 载荷：
-  `level`、`degraded`、`reason`、`configured`、`embed_status`、`reranker_status`、`last_level`、`last_fallback`、`last_ts`、`dirty_fts`、`vectors_ready`、`index_missing_tables`、`model_sig_mismatch`。
+  `level`、`degraded`、`reason`、`index_reason`、`configured`、`embed_status`、`reranker_status`、`last_level`、`last_fallback`、`last_ts`、`dirty_fts`、`vectors_ready`、`index_missing_tables`、`model_sig_mismatch`。
 - 降级判定覆盖两类原因：
   1. **模型与延迟阶梯（`L0 → L1 → L2 → L3`）**：`l3_lockout`、`gpu_disabled`、模型报错/超时、`hot_path_l1`（Pass-1 EWMA `> 220 ms` 收紧预算并跳过 Pass-2）、`hot_path_l2`、`hot_path_l3`。
-  2. **索引完整性与模型签名漂移**：即使本地模型已就绪，只要检测到 `index_missing_tables`（缺表）、`model_sig_mismatch`（GGUF SHA-256 与库内 `meta.embed_model_sig` 不一致）、`dirty_fts`（未刷盘脏全文）、`index_not_ready`（`clean_fts` 未就绪）或 `vectors_not_ready`（已配置模型且非 `L3` 且存在待同步向量），即刻标记 `degraded: true` 并在面板展示琥珀色 `降级 L1/L2/L3` 胶囊与 `.mem-degraded-bar` 横幅；而有意未配置模型的 CPU `L3`（`models_unconfigured`）显示平静 `就绪 (L3)`。
+  2. **索引完整性与模型签名漂移**：即使本地模型已就绪，只要检测到 `index_missing_tables`（缺表）、`model_sig_mismatch`（GGUF SHA-256 与库内 `meta.embed_model_sig` 不一致）、`dirty_fts`（未刷盘脏全文）、`index_not_ready`（`clean_fts` 未就绪）或 `vectors_not_ready`（已配置模型且非 `L3` 且存在待同步向量），即刻标记 `degraded: true` 并在面板展示琥珀色胶囊与 `.mem-degraded-bar` 横幅（`L0` 索引异常显示 `索引异常 (L0)` 与 `检索索引异常（L0）：...`，`L1–L3` 显示 `降级 L1/L2/L3`）；而有意未配置模型的 CPU `L3`（`models_unconfigured`）显示平静 `就绪 (L3)`。
 
 **跨层 `requestId`/`turnId` 脱敏 Trace 与日志轮转（`dsh-auto-recall/lib/trace.js`, `worker_v2.py`, `InjectTab.tsx`, `scripts/doctor.py`）**：
 - 全链路关联：`dsh-auto-recall` 生成不透明 `requestId`（`<= 64` 字符，经凭据校验）与 `turnId`，传入 `worker_v2.py` (`recall.query`) 并在响应原样回显，同步写入 `auto-recall.jsonl` 与面板 `InjectTab`（常驻展示 `L0–L3` 徽标；调试模式下展示 `req:<8>`、降级原因与 `rejectedReasons`），支持 `scripts/doctor.py --trace-log ... --request-id <id>` 精准串查。
 - 深度脱敏与轮转：`trace.js` 写入前对嵌套数组/对象键值递归执行凭据清理（包括 `password`、`api_key`、`secret`、`Bearer ...` 等分拆键值），先序列化快照再入串行队列，避免后续对象变更污染落盘记录；日志文件达到 **`5 MiB`** 时顺序轮转保留最多 **`3`** 份历史（`.1` / `.2` / `.3`），POSIX 强制 `0o600` 权限。
-- 隐私隔离：`noTrace` / `privateMode` / `private_keyword` 下严格 fail-closed：内存中仅留结构化字段（`private_keyword` 跳过不附 `turnId`），**绝不触发任何磁盘写入**；且每次遗忘事件会立即清空 Worker 内的 `_last_retrieval`。
+- 隐私隔离：`noTrace` / `privateMode` / `private_keyword` 下严格 fail-closed：内存中仅留结构化字段（`private_keyword` 跳过不附 `turnId`），不写入磁盘；且每次遗忘事件会立即清空 Worker 内的 `_last_retrieval`。
 
 ### 2.4 证据锚定式上下文压缩连续性与 KV-Cache 裁剪 (`plugins/dsh-continuity/`)
 
@@ -106,7 +106,7 @@
 ### 2.6 本地运维工具链与 `backup-restore` 防复活护栏 (`scripts/`)
 
 - **`scripts/setup-models.py`**：双 0.6B 与 `llama-server` 一键下载/安全解压、`.cache/` 自动清理与 `manifest.sha256.json` 校验。
-- **`scripts/doctor.py`**：100% 只读综合体检（环境、8 组契约镜像哈希、SQLite `?mode=ro` + WAL/FTS/向量/签名漂移/墓碑复活抽查、热层、模型资产与隐私安全的 `--tail-trace` / `--request-id` 日志检视）。
+- **`scripts/doctor.py`**：100% 只读综合体检（环境、8 组契约镜像哈希、SQLite `?mode=ro` + WAL/FTS/向量/签名漂移/活跃行墓碑复活核查、热层、模型资产与隐私安全的 `--tail-trace` / `--request-id` 日志检视）。
 - **`scripts/backup-restore.py`**（100% 纯标准库）：
   - `backup`：通过 `sqlite3.Connection.backup()` 在线原子热备主库与连续性库 + `PRAGMA quick_check` + 热层文件打包，并将 `db_forget_epoch` 写入 `backup-manifest.json`（默认拒绝输出到仓库根目录内，除非 `--allow-in-repo`）。
   - `verify`：严格拒绝路径穿越、符号链接/硬链接/设备文件、重复或大小写碰撞成员、未登记文件、SHA-256 失配及损坏库，并校验 `db_forget_epoch` 与解压库一致。
@@ -118,11 +118,12 @@
 
 | 适配面 | DSH `0.3.0-rc.2` – `0.3.0-rc.5` | DSH `0.4.0-rc.2` (`29eacede`) & `0.4.1-alpha.1` (`feb0b027`) |
 | :--- | :--- | :--- |
+| **运行基线与面板加载** | Node `>= 22.16.0`（Desktop `0.3.0-rc.5` 内置 Node `24.22.3`）；内置 `client.js` 单参 `factory(require)` 兼容 | Node `^24.22.3 \|\| >=26.13.1`；保持 `client.js` 单参 `factory(require)` 兼容 |
 | **认证、HTTP/SSE 与 LLM 路由** | `connection:authentication` + `webServer.register`；读取 `llm.adapters` | `createOwnerCheck` 双键兼容 `connection:authentication` 与 `connection.authentication`（LIFO 释放保留旧有效绑定）；相对路径 SSE（`dsh-mem/events`）；`reverse-rpc.js` 优先调用公开 `llm.listProviders()` 并统一解析 `LlmError` 大写/拒答错误码与 `failure` 嵌套载荷 |
-| **Preset 隔离与压力预算** | 直接通过 `ctx` 读取 `compaction` / `toolResultPruner`；预算扣除 `reservedCompletionTokens` | `agentService(ctx, agent, key)` 经 `agentPresets.serviceFor` 穿透 Web/Desktop preset 隔离；`thresholds.js` 通过 `v4Policy` 区分 `0.4.0+` 公式（不扣 `reservedCompletionTokens`、默认 `0.90 / 32_768`），避免误伤 `0.3.0-rc.4/5`；`requestFinish` 补齐 `max-tokens` 溢出恢复 |
+| **Preset 隔离与压力预算** | 直接通过 `ctx` 读取 `compaction` / `toolResultPruner`；预算扣除 `reservedCompletionTokens` | `agentService(ctx, agent, key)` 经 `agentPresets.serviceFor` 穿透 Web/Desktop preset 隔离；`thresholds.js` 通过 `v4Policy` 区分 `0.4.0+` 公式（不扣 `reservedCompletionTokens`、默认 `0.90 / 32_768`），避免误伤 `0.3.0-rc.4/5`；`agent/request-error` + `agent/request-finish` 双监听补齐 `max-tokens` 溢出恢复 |
 | **压缩指令与超窗/遗忘守卫** | 单一 `COMPACTION_INSTRUCTION`、`<compacted-summary>` 与 `PREAMBLE` | `journal.js` / `compaction.js` 通过 `isCompactionInstruction` 同时匹配标准版与 `0.4.1-alpha.1` 精简版 `COMPACTION_INSTRUCTION_V041`；`<recent-messages>` 顺序词法剥离 + 新版 `CHECKPOINT_PREAMBLE`；严格字面 `OMISSION_NOTE` Fail-Closed 前缀对齐与 `groupTurns` `forgetFloor` 跨轮守卫 |
 | **上下文源与 PTC 主动召回** | 基础上下文源过滤；直调 `dsh_memory_search` 工具与 `'tool-calls'` 终态确认 | 补齐 14 项 `0.4.0+` 尾随非对话 `role: 'user'` 上下文源过滤及 `tool-jobs` 空闲唤醒路由守卫；`0.4.1-alpha.1` 默认 `ptc`（`run_code` 沙箱）模式下以 `rootCallId` / `tool/ptc-dispatch` 打通采纳确认、历史过期擦除与 `filterDerived` 隐私剥离 |
-| **工具宿主与生态共存** | PTC 工具 schema 冻结兼容；Standard Schema `Config` 完全支持 | `dsh_memory_search` 与 `continuity_manage` 声明 `host: 'independent'`（兼容远程 SSH/exec-host）；与 `@deepseek-ai/dsh-session-search-sqlite` 及 `@deepseek-ai/dsh-tool-session-query` 零冲突共存；`chat` 预设白名单与 `dsh config schema` 诊断边界见下方说明 |
+| **工具宿主与生态共存** | PTC 工具 schema 冻结兼容；Standard Schema `Config` 完全支持 | `dsh_memory_search` 与 `continuity_manage` 声明 `host: 'independent'`（兼容远程 SSH/exec-host）；与 `@deepseek-ai/dsh-session-search-sqlite` 及 `@deepseek-ai/dsh-tool-session-query` 零冲突共存；`chat` 预设白名单与 `dsh config schema` 诊断说明见下文 |
 
 **`0.4.0-rc.2` / `0.4.1-alpha.1` 关键机制细节**：
 - **`agentService` 穿透 preset 隔离（`dsh-continuity/src/runtime.js`, `checkpoint.js`, `pruner.js`）**：`agentService(ctx, agent, key)` 优先通过 `agentPresets.serviceFor(agent, key)` 解析目标会话所属 preset 内的 `compaction` 配置与 `toolResultPruner` 实例（在缺失 `agentPresets` 或包装 agent 不支持时自动回退根 `service(ctx, key)`），确保 Web/Desktop 多 preset 隔离下压前检查点与空闲裁剪持续生效。
@@ -136,12 +137,12 @@
   - `ptcDispatchHasMemory` 过滤 `isError: true` 与空命中状态（`no_match` / `blocked` / `invalid_query` / `already_loaded` / `timeout` / `unavailable` / `limit_reached` / `disabled` 且无 `evidence`/`coldMatches`），防止误擦未实际加载记忆的普通 `run_code` 结果；对无法 JSON 解析或被 spill 截断的载荷保持 fail-closed 视为含记忆。
   - `llm/stream` 基于 `rootCallId` 核对序列化输出并完成采纳确认或历史过期擦除（`[memory result expired]`）；`dsh-continuity` 的 `filterDerived` 同步扫描 `tool/ptc-dispatch` / `tool/ptc-dispatch-start`，将 `rootCallId` 纳入压缩隐私剥离范围。
 - **14 个新上下文源与 `tool-jobs` 空闲唤醒守卫（`conversation-rules.js`, `reverse-rpc.js`）**：两端同步将 14 项 `0.4.0+` 尾随非对话 `role: 'user'` 注入源（`latest-reminder`、`session-reference`、`plugin-reference`、`action-cards`、`todo-reminder`、`tool-goal`、`tool-jobs`、`cua-held-inputs`、`cua-inputs-released`、`cua-activity`、`hooks-claude-code`、`hooks-codex`、`timeline-priority`、`dsh-session-title-llm`）排除出真实用户回合判定；`reverse-rpc.js:ordinaryChat` 在倒序扫描遇到 `tool-jobs` 后若早于真实用户回合先遇到 `assistant` 消息即拒绝捕获路由，避免空闲会话后台任务通知借旧用户回合触发提纯。
-- **`session-search-sqlite` 零冲突隔离与宿主预设边界**：与默认挂载的 `@deepseek-ai/dsh-session-search-sqlite` 及实验性 `@deepseek-ai/dsh-tool-session-query` 在工具名、Cordis 服务名与本地数据库文件上完全独立、零冲突共存；但宿主会话日志及 `session-search-sqlite` 派生索引由宿主维护，位于本地 `mem_v2.sqlite` 遗忘作用域之外。`0.4.1-alpha.1` 的 `chat` 预设自带 `includeRuntimeContext: false` 与工具白名单 `[web_search, web_fetch]`（被动 `dsh-auto-recall` 与连续性隐私记录仍正常，不强行对抗宿主模式语义）；Standard Schema `Config` 运行与同步正常，仅 `dsh config schema` 诊断标为 `unsupported`。
+- **与 `session-search-sqlite` 共存及宿主预设说明**：与默认挂载的 `@deepseek-ai/dsh-session-search-sqlite` 及实验性 `@deepseek-ai/dsh-tool-session-query` 在工具名、Cordis 服务名与本地数据库文件上完全独立、共存运行；宿主会话日志及 `session-search-sqlite` 派生索引由宿主维护，独立于本地 `mem_v2.sqlite` 遗忘范围。`0.4.1-alpha.1` 的 `chat` 预设启用 `includeRuntimeContext: false` 与工具白名单 `[web_search, web_fetch]`，该模式下被动 `dsh-auto-recall` 与连续性隐私记录正常生效；Standard Schema `Config` 运行与同步正常，`dsh config schema` 诊断显示为 `unsupported`。
 
 ---
 
-## 4. 适用边界 / Scope & Architectural Boundaries
+## 4. 设计定位与适用范围 / Scope & Design Profile
 
-- **单机个人工作区定位（1k–50k 条记忆）**：以本地 SQLite WAL 可靠性、低显存（~2.45 GiB）与零外部服务为核心目标，不面向多租户分布式云端向量集群。
+- **单机个人工作区（1k–50k 条记忆）**：聚焦本地 SQLite WAL、低显存（~2.45 GiB）与零外置服务，面向单机个人与开发工作区。
 - **跨平台范围**：Win64 Job Object 与 POSIX 进程组隔离均已实现；自动化 CUDA 12/13 双 0.6B 托管在 Windows 实测验证，Linux/macOS 开箱运行 CPU `L3` 并支持对接本机 POSIX `llama-server`。
 - **双语启发式画像**：确定性否定、拒答、日期锚定、说话人归因与压缩手帐规则主要面向中文与中英双语日常/工程对话，并借助双 0.6B 神经检索桥接跨语种与纯英文场景。

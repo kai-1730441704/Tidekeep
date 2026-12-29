@@ -1,6 +1,6 @@
 # 变更日志 / Changelog
 
-本文件以诚实、精简的工程口径记录 `dsh-local-memory` 各版本的关键变更。
+记录 `dsh-local-memory` 各版本的关键变更。
 
 ---
 

@@ -79,7 +79,7 @@ python scripts/setup-models.py --model-root /abs/path/to/models --verify
 3. **改配置**：在 DSH `cordis.patch.yml` 中：
    - `dsh-memory-panel` 下设置 `modelAssetRoot: /abs/path/to/models`、`prewarmModels: true`、`retrieval_profile: c1_live`；
    - `dsh-auto-recall` 下同步取消注释 `retrieval_profile: c1_live`。
-4. **重启并自检**：重启 DSH 后，后台会增量补齐历史记忆的双路影子向量；执行只读自检验证 `L0_ready` 与数据库索引健康：
+4. **重启并自检**：重启 DSH 后，后台会增量补齐历史记忆的双路影子向量；执行只读自检验证 `[PASS] models: L0`（`--json` 中 `status` 为 `L0_ready`）与数据库索引健康：
    ```bash
    python scripts/doctor.py --db /abs/path/to/mem_v2.sqlite --model-root /abs/path/to/models
    ```
@@ -89,7 +89,7 @@ python scripts/setup-models.py --model-root /abs/path/to/models --verify
 ## 4. 非 CUDA 与跨平台提示 / Non-CUDA & Cross-Platform Notes
 
 - **无 NVIDIA 显卡（纯 CPU / AMD / Intel / 核显）**：直接留空 `modelAssetRoot`（并将 `prewarmModels: false`），系统默认以零依赖的 SQLite FTS5 **`L3`** 模式运行，所有治理、遗忘、热层 CAS 与压缩手帐功能完全可用，且不会弹出降级告警。
-- **Linux / macOS**：开箱支持 CPU `L3`。若需启用本地模型，可运行 `--download-llama` 拉取对应平台预编译包或将本地编译的 POSIX `llama-server` 放至 `<model-root>/llama-server/llama-server`（权限 `0755`），再执行 `--generate-manifest`；请注意自动化 CUDA 12/13 双 0.6B 监督与 NVML 显存迟滞目前以 **Windows + NVIDIA CUDA 12/13** 为完整实测基线，macOS/Linux GPU 后端需视各自 PyTorch / `llama.cpp` 构建环境验证。
+- **Linux / macOS**：开箱支持 CPU `L3`。若需启用本地模型，可运行 `--download-llama` 拉取对应平台预编译包或将本地编译的 POSIX `llama-server` 放至 `<model-root>/llama-server/llama-server`（权限 `0755`），再执行 `--generate-manifest`；自动化 CUDA 12/13 托管与 NVML 显存迟滞当前在 Windows + NVIDIA CUDA 12/13 上完成实测；Linux / macOS 的 GPU 加速取决于本机 PyTorch 与 `llama.cpp` 构建环境。
 - **上游 `llama.cpp` Release 资产变动**：如 `--download-llama` 提示在 `latest` 中未匹配到 Windows CUDA 12 压缩包，请传入 `--llama-tag <release-tag>` 锁定已知提供 CUDA 12 构建的发行标签。
 
 ---
@@ -118,7 +118,7 @@ python scripts/setup-models.py --model-root /abs/path/to/models --verify
 
 ## 7. 运行时安全控制 / Runtime Safety Controls
 
-- **仅环回 IPC + 临时认证**：`llama-server` 与 `reranker_service.py` 严格绑定 `127.0.0.1` 随机端口（绝不探测或占用 `11434` / `18771`），每次启动生成独立 256-bit Bearer Token。
+- **仅环回 IPC + 临时认证**：`llama-server` 与 `reranker_service.py` 严格绑定 `127.0.0.1` 随机端口（不使用 `11434` / `18771` 端口），每次启动生成独立 256-bit Bearer Token。
 - **进程生命周期隔离**：Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win64 Job Object，POSIX 使用独立进程组，宿主异常退出时确保零孤儿 GPU 进程残留。
 - **CUDA 缓存安全加固**：为模型子进程配置独立 512 MiB `CUDA_CACHE_PATH`（POSIX `0o700` 按 UID 隔离、拒绝符号链接/Windows 重解析点）与 `CUDA_MODULE_LOADING=LAZY`，异常时安全回退禁用缓存。
 - **NVML 显存压力迟滞**：空闲显存低于 `2,560 MiB` 持续 `20 s` 自动卸载重排模型（`L0 → L2`）为其他 GPU 任务让路；高于 `6,144 MiB` 持续 `60 s` 后自动恢复。
