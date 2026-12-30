@@ -5,6 +5,9 @@
   "license": "MIT",
   "type": "module",
   "main": "index.js",
+  "engines": {
+    "node": ">=22.16.0"
+  },
   "files": [
     "index.js",
     "lib/**",

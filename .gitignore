@@ -34,6 +34,9 @@ node_modules/
 dist/
 *.js.map
 
+# Generated local benchmark outputs
+benchmarks/*.fts.json
+
 # Temporary / OS files
 .tmp/
 tmp/

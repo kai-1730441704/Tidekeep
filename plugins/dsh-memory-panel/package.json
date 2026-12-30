@@ -4,6 +4,10 @@
   "private": false,
   "license": "MIT",
   "type": "module",
+  "main": "./index.js",
+  "engines": {
+    "node": ">=22.16.0"
+  },
   "description": "Native DSH memory governance and retrieval sidebar panel (RPC /dsh-mem) / 原生 DSH 记忆治理与检索侧边栏面板",
   "exports": {
     ".": "./index.js",

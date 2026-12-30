@@ -8,7 +8,7 @@ from datetime import timedelta
 from .core import db as core_db, security, text as core_text
 from .migrations.index import table_columns
 from .policy import clean_turn, fiction_or_meta, private_text
-from .policy_tuning import LOOP_POLICY, owner_datetime, owner_timestamp
+from .policy_tuning import LOOP_POLICY, owner_datetime, owner_timestamp, owner_zone
 from .schema import ensure_memory_schema, transaction
 
 CARE_LOOP_EXPIRY_S = 14 * 86400
@@ -119,12 +119,11 @@ def anchored_due_at(text, now):
 def event_stamp(value):
     if isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\d", value):
         from datetime import datetime
-        from .policy_tuning import _zone
         wall = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if len(value) == 10:
             wall += timedelta(days=1)
         if wall.tzinfo is None:
-            wall = wall.replace(tzinfo=_zone("Asia/Shanghai"))
+            wall = wall.replace(tzinfo=owner_zone())
         return wall.timestamp()
     stamp = _finite(value)
     return stamp / 1000 if stamp >= 1e11 else stamp
@@ -133,8 +132,7 @@ def event_stamp(value):
 def event_end(text, now):
     """Latest end of the stated local period. Decline ambiguous future dates."""
     from datetime import datetime
-    from .policy_tuning import _zone
-    wall = datetime.fromtimestamp(now, _zone("Asia/Shanghai"))
+    wall = datetime.fromtimestamp(now, owner_zone())
     day = wall.replace(hour=0, minute=0, second=0, microsecond=0)
     if re.search(r"明年|下月|下个月|下下周|下星期|下礼拜|几天后|过几天|改天|跨周|某天|有空时|不确定哪天|择日|月底|下旬", text):
         raise ValueError("ambiguous date")
@@ -212,8 +210,7 @@ def topic(body):
 
 def matter_key(body, event_at, intent_type="legacy_unknown"):
     from datetime import datetime
-    from .policy_tuning import _zone
-    wall = datetime.fromtimestamp(event_at, _zone("Asia/Shanghai"))
+    wall = datetime.fromtimestamp(event_at, owner_zone())
     if not (wall.hour or wall.minute or wall.second or wall.microsecond):
         wall -= timedelta(microseconds=1)
     return topic(body), wall.date().isoformat(), intent_type

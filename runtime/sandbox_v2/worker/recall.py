@@ -504,6 +504,7 @@ def confirm_recall(self, params):
             "stop",
             "end_turn",
             "tool_calls",
+            "tool-calls",
         ):
             return reject
     session_auth = self.queue._policy(self._conn, session).get("authVersion") if session else None

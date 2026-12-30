@@ -51,7 +51,7 @@ function localDay(ms, zone) {
   }
 }
 
-// Naive ISO wall clocks already describe a local calendar day.
+// Naive ISO wall clocks already describe an owner-local day.
 export function ownerDate(value, zone) {
   if (value instanceof Date) return localDay(value.getTime(), zone);
   if (typeof value === 'number' || (typeof value === 'string' && numeric.test(value.trim()))) {

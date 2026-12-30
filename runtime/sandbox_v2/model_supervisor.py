@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -121,6 +122,8 @@ class ModelAssetError(ValueError):
 
 def model_candidates(model_asset_root=None):
     explicit = model_asset_root if model_asset_root is not None else os.getenv("DSH_MEM_MODEL_ROOT")
+    if isinstance(explicit, str):
+        explicit = explicit.strip() or None
     if explicit is not None:
         return [Path(explicit)]
     # Bound discovery to this installation when DSH_MEM_MODEL_ROOT is unset.
@@ -359,9 +362,10 @@ def torch_python():
         return sys.executable
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
-        cand = Path(local_app) / "Programs/Python/Python313/python.exe"
-        if cand.is_file():
-            return str(cand)
+        for version in ("Python313", "Python312"):
+            cand = Path(local_app) / f"Programs/Python/{version}/python.exe"
+            if cand.is_file():
+                return str(cand)
     return sys.executable
 
 
@@ -565,11 +569,22 @@ class ModelSupervisor:
             self._base_mib = None
             native = self._native
             self._native = None
-        for ep in eps:
-            ep.close()
-        if job:
-            job.close()
-        for child in children:
-            child.stop()
-        if native:
-            native.close()
+        try:
+            for ep in eps:
+                ep.close()
+            if job:
+                try:
+                    job.close()
+                except (OSError, subprocess.SubprocessError, TimeoutError):
+                    pass
+            for child in children:
+                try:
+                    child.stop()
+                except (OSError, subprocess.SubprocessError, TimeoutError):
+                    pass
+        finally:
+            if native:
+                try:
+                    native.close()
+                except (OSError, subprocess.SubprocessError, TimeoutError):
+                    pass

@@ -888,7 +888,7 @@ def _run_governance_matrix(tmp_dir: Path) -> dict:
     }
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-root", type=Path, default=Path(os.environ["DSH_MEM_MODEL_ROOT"]) if os.environ.get("DSH_MEM_MODEL_ROOT") else None)
     parser.add_argument("--fts-only", action="store_true", help="Skip GPU / dual-0.6B model benchmarks (CPU-only CI mode)")
@@ -899,7 +899,7 @@ def main():
 
     if args.only_reranker_ab:
         print(json.dumps(_run_reranker_ab(args.model_root), ensure_ascii=False))
-        return
+        return 0
 
     dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
 
@@ -1034,7 +1034,14 @@ def main():
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"Benchmark report saved to {args.output}")
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        gov = report["group3_governance_matrix"]
+        ablation = report["group2_retrieval_ablation"]
+        gov_ok = gov.get("total_cases", 0) > 0 and gov.get("total_passed") == gov.get("total_cases")
+        resurrection_ok = bool(ablation) and all(
+            entry.get("forbidden_resurrections", 0) == 0 for entry in ablation.values()
+        )
+        return 0 if (gov_ok and resurrection_ok) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

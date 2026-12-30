@@ -289,9 +289,13 @@ def cmd_restore(args: argparse.Namespace) -> dict:
                         cleaned.append(str(sc))
         _quick_check(target_db)
         gov_ok, idx_ok = _post_restore_audit(target_db)
-    return {"ok": True, "action": "restore", "restored_db": str(target_db), "restored_files": len(plan),
-            "cleaned_sidecars": cleaned, "pre_restore_backup": str(pre_bak) if pre_bak else None,
-            "archive_forget_epoch": archive_epoch, "target_forget_epoch": target_epoch, "governance_ok": gov_ok, "index_ok": idx_ok}
+    audit_failed = gov_ok is False or idx_ok is False
+    res = {"ok": not audit_failed, "action": "restore", "restored_db": str(target_db), "restored_files": len(plan),
+           "cleaned_sidecars": cleaned, "pre_restore_backup": str(pre_bak) if pre_bak else None,
+           "archive_forget_epoch": archive_epoch, "target_forget_epoch": target_epoch, "governance_ok": gov_ok, "index_ok": idx_ok}
+    if audit_failed:
+        res["error"] = "post_restore_audit_failed"
+    return res
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "action": args.command, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    return 0 if res.get("ok", True) else 1
 
 
 if __name__ == "__main__":

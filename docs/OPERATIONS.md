@@ -8,7 +8,7 @@
 
 [`scripts/doctor.py`](../scripts/doctor.py) 以 100% 只读方式检查本地运行环境与数据资产（不会修改数据库或触发任何模型下载）：
 
-- **运行环境与依赖**：检查 Python（`doctor.py` 当前检查 `>= 3.11`；实际 Worker 运行需 Python `>= 3.12`）、Node.js（`>= 22.16.0`）、核心依赖（`numpy`、`pydantic`、`markdown_it`）与可选依赖（`torch`、`transformers`、`httpx`、`nltk`）。
+- **运行环境与依赖**：检查 Python（`>= 3.12`，推荐 `3.13`）、Node.js（`>= 22.16.0`）、核心依赖（`numpy`、`pydantic`、`markdown_it`）与可选依赖（`torch`、`transformers`、`httpx`、`nltk`）。
 - **8 组跨语言契约校验**：逐份核验 Python 与 JS 镜像的 SHA-256 一致性及切片约束，覆盖全部 8 组契约文件：
   `credentials.json`、`owner-date.json`、`policy.json`、`markers.json`、`privacy-fields.json`、`qwen-single-han.b64`、`sqlite-stores.json`、`rerank-instructs.json`。
 - **SQLite `?mode=ro` 完整性检查**：以 `PRAGMA query_only = ON` 只读打开数据库（无活 WAL 时加 `immutable=1`），核验 `PRAGMA quick_check`、`user_version=4` / `meta.schema_version='5'`、`governance_audit`、FTS5 索引与向量就绪度、Embedding 模型签名漂移（`model_sig_mismatch`）以及活跃行墓碑复活全量核查（`tombstone_resurrection`），并读取汇报 `journal_mode`（如 `wal`，非 WAL 不直接判错）。
@@ -133,6 +133,8 @@ npm run test:js
 npm run test:e2e
 npm run audit:privacy
 
-# 3. 修改面板前端 TSX 后，使用 esbuild 重建单文件 client.js
-npm install --no-save esbuild && npm run build:panel
+# 3. 修改面板前端 TSX 后，使用固定版本 esbuild 重建单文件 client.js 并核验产物一致性
+npm install --no-save esbuild@0.25.5
+npm run build:panel
+node scripts/build-panel.mjs --check   # 仅校验 client.js 与 src-client 一致（不写文件；亦可用 npm run build:panel:check）
 ```

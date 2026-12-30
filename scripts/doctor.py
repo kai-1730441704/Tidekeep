@@ -30,7 +30,7 @@ SAFE_TRACE_FIELDS = (
 
 def check_runtime_env() -> dict:
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    py_ok = sys.version_info >= (3, 11)
+    py_ok = sys.version_info >= (3, 12)
     core = {n: importlib.util.find_spec(n) is not None for n in CORE_DEPS}
     optional = {n: importlib.util.find_spec(n) is not None for n in OPTIONAL_DEPS}
     node_ver, node_ok = None, False
@@ -38,7 +38,7 @@ def check_runtime_env() -> dict:
         out = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=5, check=False)
         if out.returncode == 0 and (m := re.match(r"^v?(\d+)\.(\d+)\.(\d+)", out.stdout.strip())):
             node_ver, node_ok = out.stdout.strip(), (int(m.group(1)), int(m.group(2))) >= (22, 16)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     ok = py_ok and all(core.values()) and node_ok
     return {"status": "ok" if ok else "fail", "ok": ok, "python": {"version": py_ver, "ok": py_ok},
@@ -101,7 +101,7 @@ def check_contracts(repo_root: Path = REPO_ROOT) -> dict:
                 except (UnicodeDecodeError, ValueError):
                     invalid.append(rel)
                     continue
-            digests[rel] = hashlib.sha256(raw).hexdigest()
+            digests[rel] = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
         uniq = sorted(set(digests.values()))
         if name in SLICED_CONTRACT_GROUPS and not missing and not invalid:
             parity_ok, extra_inv, mismatched = _check_sliced_group(name, parsed)

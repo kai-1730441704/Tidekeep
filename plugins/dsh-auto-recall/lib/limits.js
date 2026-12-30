@@ -44,6 +44,7 @@ export const HOT_PRIVATE_TAG_PATTERNS = [
   /\[private\]/i,
   /#private\b/i,
   /privacy\s*[:=]\s*private/i,
+  /zone\s*[:=]\s*private/i,
   /<!--\s*private\s*-->/i,
 ];
 export const ACTIVE_RENDER_MAX_UTF8_BYTES = 1360;

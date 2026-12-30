@@ -271,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
         args.download_reranker = args.download_embed = args.download_llama = args.generate_manifest = args.verify = True
     try:
         args.llama_tag = validate_llama_tag(args.llama_tag)
-        hf_endpoint = validate_https_url(args.hf_mirror, allow_query=False) if args.hf_mirror is not None else (os.getenv("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+        raw_hf = args.hf_mirror if args.hf_mirror is not None else (os.getenv("HF_ENDPOINT") or "https://huggingface.co")
+        hf_endpoint = validate_https_url(raw_hf, allow_query=False)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -279,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print(json.dumps(build_plan(args, root, hf_endpoint), indent=2, ensure_ascii=False))
         return 0
-    if args.hf_mirror is not None:
+    if args.hf_mirror is not None or os.getenv("HF_ENDPOINT"):
         os.environ["HF_ENDPOINT"] = hf_endpoint
     ran = [fn() for cond, fn in (
         (args.download_reranker, lambda: download_reranker(root, args.reranker_repo)),

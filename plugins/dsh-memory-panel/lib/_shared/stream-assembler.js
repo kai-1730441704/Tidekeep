@@ -333,7 +333,7 @@ async function nextChunk(iterator, options) {
 }
 
 /**
- * Mood-compatible (stream, maxChars, options) or (stream, policy).
+ * Accepts (stream, maxChars, options) or (stream, policy).
  * deadlineAtMs uses the monotonic performance.now() clock.
  */
 export async function assembleStreamText(stream, limit = Infinity, options = {}) {

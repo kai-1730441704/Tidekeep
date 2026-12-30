@@ -26,7 +26,8 @@ export function buildSandboxAllowedRoots(dbPath, hotDir, workerScript = '') {
   }
   if (dbPath && dbPath !== ':memory:') candidates.push({ dir: path.dirname(dbPath), fromEnv: false });
   if (hotDir) candidates.push({ dir: hotDir, fromEnv: false });
-  const tmpNorm = path.resolve(os.tmpdir()).toLowerCase();
+  const tmpAbs = path.resolve(os.tmpdir());
+  const tmpNorm = process.platform === 'win32' ? tmpAbs.toLowerCase() : tmpAbs;
   const baselineDb = workerScript
     ? path.resolve(path.dirname(workerScript), '..', 'mem.sqlite')
     : '';
@@ -84,10 +85,15 @@ export function resolveHotDir(config = {}, dbPath = resolveDbPath(config)) {
 }
 
 export function resolveModelAssetRoot(config = {}) {
-  const root = config.modelAssetRoot ?? config.model_asset_root ?? process.env.DSH_MEM_MODEL_ROOT;
-  if (root === undefined) return undefined;
-  if (typeof root !== 'string' || !path.isAbsolute(root)) throw new Error('absolute_model_root_required');
-  return path.resolve(root);
+  for (const candidate of [config.modelAssetRoot, config.model_asset_root, process.env.DSH_MEM_MODEL_ROOT]) {
+    if (candidate == null) continue;
+    if (typeof candidate !== 'string') throw new Error('absolute_model_root_required');
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (!path.isAbsolute(trimmed)) throw new Error('absolute_model_root_required');
+    return path.resolve(trimmed);
+  }
+  return undefined;
 }
 
 export function cloudSettings(config = {}, sandbox = isSandbox(config), recall = {}) {
@@ -109,11 +115,13 @@ export function resolvePythonBin(configured) {
   if (configured) return configured;
   if (process.env.DSH_PYTHON_BIN) return process.env.DSH_PYTHON_BIN;
   if (process.platform === 'win32') {
-    const winCandidates = [
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python313', 'python.exe'),
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe'),
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python311', 'python.exe'),
-    ];
+    const localApp = String(process.env.LOCALAPPDATA || '').trim();
+    const winCandidates = localApp
+      ? [
+          path.join(localApp, 'Programs', 'Python', 'Python313', 'python.exe'),
+          path.join(localApp, 'Programs', 'Python', 'Python312', 'python.exe'),
+        ]
+      : [];
     for (const candidate of winCandidates) {
       if (candidate && fsSync.existsSync(candidate)) return candidate;
     }

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -2670,4 +2672,327 @@ test('dsh-auto-recall: Wave 1B evidence premise_flags gating (#14-JS)', async ()
   assert.equal(activeExempt.items.length, 1);
   assert.equal(activeExempt.items[0].tier, 'A');
   assert.equal(activeExempt.items[0].rrFastPass, true);
+});
+
+test('cross-plugin _shared/ modules and lib re-copies remain LF-normalized SHA-256 identical', () => {
+  const sha256Lf = (absPath) => crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(absPath, 'utf8').replace(/\r\n/g, '\n'), 'utf8')
+    .digest('hex');
+
+  const sharedDirs = [
+    path.join(AUTO_RECALL_DIR, 'lib', '_shared'),
+    path.join(REPO_ROOT, 'plugins', 'dsh-continuity', 'src', '_shared'),
+    path.join(PANEL_DIR, 'lib', '_shared'),
+  ];
+  const byBasename = new Map();
+  for (const dir of sharedDirs) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.js')) continue;
+      const list = byBasename.get(entry.name) ?? [];
+      list.push(path.join(dir, entry.name));
+      byBasename.set(entry.name, list);
+    }
+  }
+  const groups = [
+    ...[...byBasename.entries()].filter(([, paths]) => paths.length > 1),
+    ['human-turn.js (lib vs _shared)', [
+      path.join(AUTO_RECALL_DIR, 'lib', 'human-turn.js'),
+      path.join(AUTO_RECALL_DIR, 'lib', '_shared', 'human-turn.js'),
+    ]],
+    ['privacy-fields.js (auto-recall vs panel lib)', [
+      path.join(AUTO_RECALL_DIR, 'lib', 'privacy-fields.js'),
+      path.join(PANEL_DIR, 'lib', 'privacy-fields.js'),
+    ]],
+  ];
+  assert.ok(groups.length >= 7, `Expected >= 7 shared parity groups, got ${groups.length}`);
+  for (const [label, paths] of groups) {
+    const hashes = new Map(paths.map((p) => [path.relative(REPO_ROOT, p), sha256Lf(p)]));
+    assert.equal(
+      new Set(hashes.values()).size,
+      1,
+      `Shared module drift detected in ${label}: ${JSON.stringify(Object.fromEntries(hashes))}`,
+    );
+  }
+});
+
+test('Wave 2B: hot private tags, continuity exposure contract parity, and context source set parity', async () => {
+  const { HOT_PRIVATE_TAG_PATTERNS } = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'limits.js'));
+  const { RECALL_CONTEXT_SOURCES } = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'conversation-rules.js'));
+  const { NON_DIALOGUE_CONTEXT_SOURCES } = await importFile(path.join(PANEL_DIR, 'lib', 'reverse-rpc.js'));
+  const { exposureMethods } = await importFile(
+    path.join(REPO_ROOT, 'plugins', 'dsh-continuity', 'src', 'continuity', 'exposure.js'),
+  );
+  const autoPrivacy = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'privacy-fields.js'));
+  const panelPrivacy = await importFile(path.join(PANEL_DIR, 'lib', 'privacy-fields.js'));
+  const contract = JSON.parse(
+    fs.readFileSync(path.join(AUTO_RECALL_DIR, 'lib', '_contracts', 'privacy-fields.json'), 'utf8'),
+  );
+
+  // 1. HOT_PRIVATE_TAG_PATTERNS catches zone: private / zone=private without /g or /y flags.
+  for (const re of HOT_PRIVATE_TAG_PATTERNS) {
+    assert.equal(re.flags.includes('g') || re.flags.includes('y'), false, `Unexpected stateful flag on ${re}`);
+  }
+  assert.equal(HOT_PRIVATE_TAG_PATTERNS.some((re) => re.test('metadata zone: private note')), true);
+  assert.equal(HOT_PRIVATE_TAG_PATTERNS.some((re) => re.test('metadata zone=private note')), true);
+  assert.equal(HOT_PRIVATE_TAG_PATTERNS.some((re) => re.test('metadata ZONE : PRIVATE')), true);
+  assert.equal(HOT_PRIVATE_TAG_PATTERNS.some((re) => re.test('metadata zone: work note')), false);
+
+  // 2. Re-exported lib/privacy-fields.js stays functional in both plugins.
+  assert.equal(autoPrivacy.exposureFlags({ priv: true }).priv, true);
+  assert.equal(panelPrivacy.exposureFlags({ window_veiled: true }).shielded, true);
+
+  // 3. dsh-continuity exposure.js matches EVERY alias in privacy-fields.json plus w_work and mode: 'OFF'.
+  const evalExposure = (provided) => exposureMethods.exposure.call({
+    ctx: { get: () => undefined },
+    config: { profileId: 'default', identityScope: 'default' },
+    dependencies: { exposureProvider: () => provided },
+    pendingPrivacy: new Map(),
+    pendingForgets: new Map(),
+  }, 'sess-contract');
+
+  assert.equal(evalExposure({}).hidden, false);
+  for (const key of contract.priv) {
+    const res = evalExposure({ [key]: true });
+    assert.equal(res.privateMode, true, `priv alias ${key}`);
+    assert.equal(res.excluded, true, `priv alias ${key}`);
+    assert.equal(res.hidden, true, `priv alias ${key}`);
+  }
+  for (const key of contract.noTrace) {
+    const res = evalExposure({ [key]: true });
+    assert.equal(res.noTrace, true, `noTrace alias ${key}`);
+    assert.equal(res.excluded, true, `noTrace alias ${key}`);
+    assert.equal(res.hidden, true, `noTrace alias ${key}`);
+  }
+  for (const key of contract.workLocked) {
+    const res = evalExposure({ [key]: true });
+    assert.equal(res.workLocked, true, `workLocked alias ${key}`);
+    assert.equal(res.shielded, true, `workLocked alias ${key}`);
+    assert.equal(res.hidden, true, `workLocked alias ${key}`);
+  }
+  assert.equal(evalExposure({ tracks: { w_work: 0.70 } }).workLocked, true);
+  assert.equal(evalExposure({ tracks: { w_work: 0.70 } }).shielded, true);
+  assert.equal(evalExposure({ tracks: { w_work: 0.69 } }).workLocked, false);
+  for (const key of contract.bystanderFrozen) {
+    const res = evalExposure({ [key]: true });
+    assert.equal(res.bystanderFrozen, true, `bystanderFrozen alias ${key}`);
+    assert.equal(res.shielded, true, `bystanderFrozen alias ${key}`);
+    assert.equal(res.hidden, true, `bystanderFrozen alias ${key}`);
+  }
+  for (const key of contract.modeOff) {
+    const res = evalExposure({ [key]: true });
+    assert.equal(res.modeOff, true, `modeOff alias ${key}`);
+    assert.equal(res.shielded, true, `modeOff alias ${key}`);
+    assert.equal(res.hidden, true, `modeOff alias ${key}`);
+  }
+  for (const modeVal of ['off', 'OFF']) {
+    const res = evalExposure({ mode: modeVal });
+    assert.equal(res.modeOff, true, `mode=${modeVal}`);
+    assert.equal(res.shielded, true, `mode=${modeVal}`);
+  }
+  for (const key of contract.shielded) {
+    const res = evalExposure({ [key]: true });
+    assert.equal(res.shielded, true, `shielded alias ${key}`);
+    assert.equal(res.hidden, true, `shielded alias ${key}`);
+  }
+
+  // 4. NON_DIALOGUE_CONTEXT_SOURCES exact parity with RECALL_CONTEXT_SOURCES.
+  assert.deepEqual([...NON_DIALOGUE_CONTEXT_SOURCES].sort(), [...RECALL_CONTEXT_SOURCES].sort());
+});
+
+test('Wave 2B: panel environment, config validation, and instance lock lifecycle', async () => {
+  const { resolvePythonBin, resolveModelAssetRoot } = await importFile(path.join(PANEL_DIR, 'lib', 'environment.js'));
+  const { normalizeConfig } = await importFile(path.join(PANEL_DIR, 'lib', 'config.js'));
+  const { acquireInstanceLock } = await importFile(path.join(PANEL_DIR, 'lib', '_shared', 'instance-lock.js'));
+
+  const savedEnv = {
+    DSH_PYTHON_BIN: process.env.DSH_PYTHON_BIN,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    DSH_MEM_MODEL_ROOT: process.env.DSH_MEM_MODEL_ROOT,
+  };
+  try {
+    delete process.env.DSH_PYTHON_BIN;
+    delete process.env.LOCALAPPDATA;
+    delete process.env.DSH_MEM_MODEL_ROOT;
+
+    const py = resolvePythonBin();
+    assert.equal(py, process.platform === 'win32' ? 'python' : 'python3');
+    assert.equal(py.includes(path.sep), false);
+
+    assert.equal(resolveModelAssetRoot({}), undefined);
+    assert.equal(resolveModelAssetRoot({ modelAssetRoot: '' }), undefined);
+    assert.equal(resolveModelAssetRoot({ modelAssetRoot: '   ' }), undefined);
+    assert.equal(resolveModelAssetRoot({ modelAssetRoot: null }), undefined);
+    assert.throws(() => resolveModelAssetRoot({ modelAssetRoot: './models' }), /absolute_model_root_required/);
+    assert.throws(() => resolveModelAssetRoot({ modelAssetRoot: 42 }), /absolute_model_root_required/);
+    const absModels = path.resolve(os.tmpdir(), 'dsh-models-check');
+    assert.equal(resolveModelAssetRoot({ modelAssetRoot: absModels }), absModels);
+    assert.equal(resolveModelAssetRoot({ model_asset_root: '' }), undefined);
+    assert.equal(resolveModelAssetRoot({ modelAssetRoot: '', model_asset_root: absModels }), absModels);
+    process.env.DSH_MEM_MODEL_ROOT = absModels;
+    assert.equal(resolveModelAssetRoot({ modelAssetRoot: '' }), absModels);
+    delete process.env.DSH_MEM_MODEL_ROOT;
+
+    assert.equal(normalizeConfig({ retrieval_profile: 'unknown_profile' }).retrieval_profile, 'v2_safe');
+    assert.equal(normalizeConfig({ retrieval_profile: null }).retrieval_profile, 'v2_safe');
+    assert.equal(normalizeConfig({ retrieval_profile: 'c1_live' }).retrieval_profile, 'c1_live');
+    assert.equal(normalizeConfig({ retrieval_profile: 'c1_shadow' }).retrieval_profile, 'c1_shadow');
+    const blankCamel = normalizeConfig({ modelAssetRoot: '' });
+    assert.equal(blankCamel.modelAssetRoot, undefined);
+    assert.equal(Object.hasOwn(blankCamel, 'modelAssetRoot'), false);
+    const blankSnake = normalizeConfig({ model_asset_root: '' });
+    assert.equal(blankSnake.modelAssetRoot, undefined);
+    assert.equal(Object.hasOwn(blankSnake, 'model_asset_root'), false);
+    const snakeFallback = normalizeConfig({ modelAssetRoot: '', model_asset_root: absModels });
+    assert.equal(snakeFallback.modelAssetRoot, absModels);
+    assert.equal(Object.hasOwn(snakeFallback, 'model_asset_root'), false);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  // Instance lock: refcount increment/decrement, distinct-PID conflict, clean release & re-acquire.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lock-reg-'));
+  const targetDir = path.join(tmpDir, 'data');
+  const lockDir = path.join(tmpDir, 'locks');
+  const diagDir = path.join(tmpDir, 'diag');
+  const opts = { pluginName: 'dsh-memory-panel', targetDir, lockDir, diagDir };
+  let r1, r2, r3;
+  try {
+    r1 = acquireInstanceLock(opts);
+    r2 = acquireInstanceLock(opts);
+    assert.throws(
+      () => acquireInstanceLock({ ...opts, _lockPidOverride: process.pid + 1000 }),
+      /Instance lock conflict/,
+    );
+    r1();
+    assert.throws(
+      () => acquireInstanceLock({ ...opts, _lockPidOverride: process.pid + 1000 }),
+      /Instance lock conflict/,
+    );
+    r2();
+    r3 = acquireInstanceLock({ ...opts, _lockPidOverride: process.pid + 1000 });
+    assert.equal(typeof r3, 'function');
+  } finally {
+    r3?.();
+    r2?.();
+    r1?.();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('Wave 2B: build-panel.mjs ESBUILD_PATH precedence and client.js preservation', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-build-panel-test-'));
+  const clientPath = path.join(PANEL_DIR, 'client.js');
+  const buildScript = path.join(REPO_ROOT, 'scripts', 'build-panel.mjs');
+  const beforeSha = crypto.createHash('sha256').update(fs.readFileSync(clientPath)).digest('hex');
+  try {
+    const stubPath = path.join(tmpDir, 'stub-esbuild.cjs');
+    fs.writeFileSync(
+      stubPath,
+      [
+        'exports.build = async (opts) => {',
+        '  if (opts.loader && opts.loader[".css"]) {',
+        '    return { outputFiles: [{ text: ".stub-panel{color:inherit}" }] };',
+        '  }',
+        '  const js = [',
+        '    "module.exports = { default: { apply(ctx) {",',
+        '    "  ctx.locale.register(\'memory.panel\', {});",',
+        '    "  ctx.slots.register({ name: \'sidebar.panellist\', id: \'memory\' }, () => null);",',
+        '    "  ctx.slots.register({ name: \'main\', key: \'memory\' }, () => null);",',
+        '    "} } };",',
+        '  ].join("\\n");',
+        '  return { outputFiles: [{ text: js }], metafile: { outputs: { "out.js": { imports: [] } } } };',
+        '};',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const mismatch = spawnSync(process.execPath, [buildScript, '--check'], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, ESBUILD_PATH: stubPath },
+      encoding: 'utf8',
+    });
+    assert.equal(mismatch.status, 1);
+    assert.match(mismatch.stderr, /\[build-panel\] CHECK FAILED:/);
+
+    const invalid = spawnSync(process.execPath, [buildScript, '--check'], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, ESBUILD_PATH: path.join(tmpDir, 'missing-esbuild.cjs') },
+      encoding: 'utf8',
+    });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /Unable to resolve esbuild from ESBUILD_PATH=/);
+
+    const afterSha = crypto.createHash('sha256').update(fs.readFileSync(clientPath)).digest('hex');
+    assert.equal(afterSha, beforeSha);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('Wave 2B: audit-privacy.mjs --root scans fixtures, skips .venv, and catches leaks', () => {
+  const auditScript = path.join(REPO_ROOT, 'scripts', 'audit-privacy.mjs');
+  const runAudit = (rootDir, extraArgs = []) => spawnSync(
+    process.execPath,
+    [auditScript, '--root', rootDir, ...extraArgs],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-audit-test-'));
+  try {
+    const cleanRoot = path.join(tmpDir, 'clean');
+    fs.mkdirSync(path.join(cleanRoot, '.venv'), { recursive: true });
+    fs.writeFileSync(path.join(cleanRoot, 'README.md'), 'clean fixture text\n', 'utf8');
+    fs.writeFileSync(path.join(cleanRoot, '.env.example'), 'API_KEY=placeholder\n', 'utf8');
+    fs.writeFileSync(path.join(cleanRoot, '.venv', 'ignored.pyc'), 'not-scanned', 'utf8');
+    const cleanRes = runAudit(cleanRoot);
+    assert.equal(cleanRes.status, 0, cleanRes.stderr);
+
+    const cases = [
+      ['openai', 'leak.txt', ['sk', 'test1234567890abcdef'].join('-'), /\[openai_or_provider_key\]/],
+      ['google', 'leak.txt', ['AI', 'zaSyTestFixture1234567890'].join(''), /\[google_api_key\]/],
+      ['hf', 'leak.txt', ['hf', 'abcdefghijklmnopqrstuvwx'].join('_'), /\[hf_token\]/],
+      ['slack', 'leak.txt', ['xox', 'b-1234567890-abcdef'].join(''), /\[slack_token\]/],
+      ['winpath-single', 'leak.txt', ['C:', 'Users', 'alice', 'secret.txt'].join('\\'), /\[windows_user_path\]/],
+      ['winpath-escaped', 'leak.json', `{"p":"${['C:', 'Users', 'alice', 'secret.txt'].join('\\\\')}"}`, /\[windows_user_path\]/],
+      ['envlocal', '.env.local', 'SECRET=1\n', /\[forbidden_file_type\]/],
+      ['journal', 'mem.sqlite-journal', 'journal-bytes', /\[forbidden_file_type\]/],
+      ['u7a33', 'note.md', 'bad char \u7a33 here\n', /\[forbidden_u7a33\]/],
+    ];
+    for (const [id, fileName, content, expectedRule] of cases) {
+      const dir = path.join(tmpDir, `case-${id}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, fileName), content, 'utf8');
+      const res = runAudit(dir);
+      assert.equal(res.status, 1, `Expected violation for case ${id}`);
+      assert.match(res.stderr, expectedRule, `Expected ${expectedRule} for case ${id}`);
+    }
+
+    const denyDir = path.join(tmpDir, 'case-denylist');
+    fs.mkdirSync(denyDir, { recursive: true });
+    fs.writeFileSync(path.join(denyDir, 'doc.md'), 'mentions INTERNAL_CODENAME_99\n', 'utf8');
+    const denyFile = path.join(tmpDir, 'denylist.txt');
+    fs.writeFileSync(denyFile, '# comment\nINTERNAL_CODENAME_\\d+\n', 'utf8');
+    const denyRes = runAudit(denyDir, ['--denylist', denyFile]);
+    assert.equal(denyRes.status, 1);
+    assert.match(denyRes.stderr, /\[denylist_1\]/);
+
+    for (const [args, expectedErr] of [
+      [['--root'], /Missing value for --root/],
+      [['--denylist'], /Missing value for --denylist/],
+      [['--root', '--denylist', 'foo.txt'], /Missing value for --root/],
+    ]) {
+      const badArgsRes = spawnSync(process.execPath, [auditScript, ...args], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+      assert.notEqual(badArgsRes.status, 0, `Expected non-zero exit for args ${JSON.stringify(args)}`);
+      assert.match(badArgsRes.stderr, expectedErr);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });

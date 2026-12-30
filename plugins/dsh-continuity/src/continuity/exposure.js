@@ -37,15 +37,17 @@ export const exposureMethods = {
       const provided = typeof provider === 'function' ? provider(sessionId, { readOnly: true }) : null;
       const sessionInputs = [this.config, provided];
       const inputs = [this.config, recall, provided];
-      const privateMode = inputs.some((p) => p?.privateMode || p?.private_mode);
+      const privateMode = inputs.some((p) => p?.privateMode || p?.private_mode || p?.priv);
       const noTrace = inputs.some((p) => p?.noTraceMode || p?.noTrace || p?.no_trace_mode || p?.no_trace);
       const worker = service(this.ctx, this.config.workerService ?? 'dshMemoryWorker');
       const forgetFrozen = worker?.isForgetFrozen?.() === true || inputs.some((p) => p?.forgetFrozen);
       const privacyShield = this.pendingPrivacy?.get(sessionId)?.invalidateFrom != null
-        || forgetFrozen || inputs.some((p) => p?.veiled || p?.isVeiled || p?.redacted || p?.hidden);
-      const workLocked = inputs.some((p) => p?.workLockManual || p?.workLocked || p?.workLock || p?.isWork);
-      const modeOff = inputs.some((p) => p?.modeOff || p?.mode === 'off');
-      const bystanderFrozen = inputs.some((p) => p?.bystanderFrozen);
+        || forgetFrozen
+        || inputs.some((p) => p?.veiled || p?.isVeiled || p?.is_veiled || p?.windowVeiled || p?.window_veiled || p?.redacted || p?.hidden);
+      const workLocked = inputs.some((p) => p?.workLockManual || p?.work_lock_manual || p?.workLocked || p?.work_locked
+        || p?.workLock || p?.work_lock || p?.isWork || p?.is_work || Number(p?.tracks?.w_work) >= 0.70);
+      const modeOff = inputs.some((p) => p?.modeOff || p?.mode_off || String(p?.mode ?? '').toLowerCase() === 'off');
+      const bystanderFrozen = inputs.some((p) => p?.bystanderFrozen || p?.bystander_frozen);
       const restricted = inputs.some((p) => p?.restricted || p?.credentialBlocked);
       const shielded = privacyShield || workLocked || modeOff || bystanderFrozen
         || inputs.some((p) => p?.shielded);

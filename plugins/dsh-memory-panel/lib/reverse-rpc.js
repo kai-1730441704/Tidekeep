@@ -5,7 +5,7 @@ import { cloudSettings } from './environment.js';
 
 const defaultProviders = new Set(['deepseek-official', 'deepseek-account', 'deepseek', 'openai', 'anthropic']);
 const defaultModels = new Set(['deepseek-flash', 'deepseek-pro', 'deepseek-chat', 'deepseek-reasoner', 'deepseek-v4-flash', 'deepseek-v4-pro']);
-const NON_DIALOGUE_CONTEXT_SOURCES = new Set([
+export const NON_DIALOGUE_CONTEXT_SOURCES = new Set([
   'compact-checkpoint',
   'compaction',
   'auto-recall',

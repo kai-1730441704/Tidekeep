@@ -4931,4 +4931,478 @@ def test_v020_round1_fixes_env_sig_backfill_exclusions_and_query_only_mig(tmp_pa
     assert list(tmp_path.glob("query_only_v3.sqlite*.bak*")) == []
 
 
+def test_runtime_degradation_hotpath_and_nvml_hysteresis(monkeypatch):
+    from sandbox_v2 import model_supervisor as ms
+
+    class _StubChild:
+        def __init__(self, pid):
+            self.pid, self._alive = pid, True
+        def alive(self):
+            return self._alive
+        def stop(self):
+            self._alive = False
+
+    clock = [100.0]
+    monkeypatch.setattr(ms.time, "monotonic", lambda: clock[0])
+
+    # 1. HotPath EWMA hysteresis (L0 <-> L1) and timeout/unavailable cooldown (L2/L3).
+    hot = ms.HotPath()
+
+    def level_at(t, allowed=True, ready=True):
+        clock[0] = t
+        return hot.level(allowed, ready)
+
+    assert level_at(100.0) == "L0"
+    hot.observe(100.0)
+    for _ in range(3):
+        hot.observe(300.0)
+    assert hot.ewma <= 220.0 and hot.level(True, True) == "L0"
+    hot.observe(300.0)
+    assert hot.ewma > 220.0 and hot.slow is True and hot.level(True, True) == "L1"
+    for _ in range(2):
+        hot.observe(100.0)
+    assert 176.0 <= hot.ewma <= 220.0 and hot.level(True, True) == "L1"
+    hot.observe(100.0)
+    assert hot.ewma < 176.0 and hot.slow is False and hot.level(True, True) == "L0"
+
+    hot.observe(80.0, failed="rerank_timeout")
+    assert hot.consecutive_timeouts == 1 and hot.level(True, True) == "L0"
+    clock[0] = 101.0
+    hot.observe(80.0, failed="rerank_timeout")
+    assert hot.consecutive_timeouts == 2 and hot.retry_at == 116.0
+    assert level_at(115.9) == "L2" and level_at(116.0) == "L0"
+    clock[0] = 120.0
+    hot.observe(50.0, failed="rerank_unavailable")
+    assert level_at(134.9) == "L2" and level_at(135.0) == "L0"
+    assert hot.level(True, False) == "L2" and hot.level(False, True) == "L3"
+
+    # 2. NVML VRAM pressure hysteresis: 20s low -> unload, 60s high + load_allowed -> restore.
+    free_mib, gpu_ok, load_ok = [2000], [True], [True]
+    sup = ms.ModelSupervisor(
+        nvml_probe=lambda: free_mib[0], allowed=lambda: gpu_ok[0],
+        load_allowed=lambda: load_ok[0], monitor=False,
+    )
+    child, ep = _StubChild(101), ms.Endpoint(45001, "k" * 40)
+    sup.children["rerank"], sup.endpoints["rerank"] = child, ep
+    real_ensure, restored = sup.ensure, []
+
+    def _stub_ensure(name):
+        if sup.pressure.shed or not sup.allowed():
+            return real_ensure(name)
+        restored.append(name)
+        sup.children[name] = _StubChild(200 + len(restored))
+        sup.endpoints[name] = ms.Endpoint(45001 + len(restored), "k" * 40)
+        return sup.endpoints[name]
+
+    def tick_at(t, free=None, *, load=None):
+        clock[0] = t
+        if free is not None:
+            free_mib[0] = free
+        if load is not None:
+            load_ok[0] = load
+        return sup.tick()
+
+    monkeypatch.setattr(sup, "ensure", _stub_ensure)
+    try:
+        assert tick_at(0.0, 2000) is None and sup.pressure.since == 0.0
+        assert tick_at(19.0) is None and not sup.pressure.shed and sup.ready("rerank")
+        assert tick_at(19.5, 3000) is None and sup.pressure.since is None and sup.ready("rerank")
+        assert tick_at(30.0, 2400) is None and tick_at(49.9) is None and not sup.pressure.shed
+        assert tick_at(50.0) == "unload" and sup.pressure.shed and not child.alive() and ep._closed.is_set()
+        assert not sup.ready("rerank") and sup.ensure("rerank") is None
+        assert sup.hot.level(sup.allowed(), sup.ready("rerank")) == "L2"
+
+        assert tick_at(60.0, 7000) is None and tick_at(119.0) is None and sup.pressure.shed
+        assert tick_at(119.5, 5000) is None and sup.pressure.since is None
+        assert tick_at(200.0, 7000, load=False) is None and tick_at(260.0) is None and restored == []
+        assert tick_at(261.0, load=True) == "restore" and not sup.pressure.shed and restored == ["rerank"]
+        assert sup.ready("rerank") and sup.hot.level(sup.allowed(), sup.ready("rerank")) == "L0"
+
+        gpu_ok[0] = False
+        assert tick_at(270.0, 2000) is None and sup.pressure.since is None
+        assert sup.hot.level(sup.allowed(), sup.ready("rerank")) == "L3" and sup.ensure("rerank") is None
+        with pytest.raises(RuntimeError, match="model unavailable"):
+            sup.endpoint("rerank")
+    finally:
+        sup.close()
+
+
+def test_runtime_degradation_loopback_reranker_auth_and_fallback(tmp_path, monkeypatch):
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    import reranker_service
+    from sandbox_v2 import model_supervisor as ms, retrieval
+    from sandbox_v2.core import text as core_text
+    from sandbox_v2.worker.gpu_policy import gpu_allowed as policy_allows
+    from sandbox_v2.worker_v2 import WorkerV2
+
+    class _StubModel:
+        auto_mib, split_auto, fast_head = 1200.0, False, SimpleNamespace(dtype="torch.bfloat16")
+        def __init__(self):
+            self.calls = 0
+        def margins(self, query, docs, instruct, max_length, centers=None):
+            self.calls += 1
+            return [3.5 for _ in docs], [[len(docs), max_length]], ([[0, len(d)] for d in docs] if centers is not None else None)
+
+    stub = _StubModel()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), reranker_service.Handler)
+    server.key, server.busy, server.priming = "r" * 40, threading.Lock(), False
+    server.live_waiting, server.model = threading.Event(), stub
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    srv_thread.start()
+    worker = sup = None
+    try:
+        def raw_req(method, path, headers=None, payload=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            body = None if payload is None else json.dumps(payload).encode("utf-8")
+            hdrs = {**({"Content-Type": "application/json"} if body is not None else {}), **(headers or {})}
+            conn.request(method, path, body, hdrs)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            return resp.status, data
+
+        # 1. GET /health 200 payload + missing/wrong Bearer -> 401.
+        auth = {"Authorization": "Bearer " + server.key}
+        st_ok, health = raw_req("GET", "/health", auth)
+        assert st_ok == 200 and health["loaded_models"] == ["0.6b"] and health["dtype"] == "torch.bfloat16"
+        assert raw_req("GET", "/health")[0] == 401
+        assert raw_req("POST", "/rerank", {"Authorization": "Bearer " + "w" * 40}, {"query": "q", "docs": ["d"]})[0] == 401
+        bad_ep = ms.Endpoint(port, "w" * 40)
+        try:
+            with pytest.raises(OSError, match="model http 401"):
+                bad_ep.request("/health")
+        finally:
+            bad_ep.close()
+
+        # 2. Valid Bearer + real Endpoint/ModelSupervisor/SupervisedReranker/WorkerV2 -> scored L0.
+        monkeypatch.setenv("DSH_MEM_SANDBOX", "1")
+        monkeypatch.setenv("DSH_MEM_SANDBOX_TEST_ROOT", str(tmp_path))
+        holder = [None]
+        sup = ms.ModelSupervisor(
+            allowed=lambda: holder[0] is None or (policy_allows(holder[0]) and not holder[0]._closing),
+            monitor=False,
+        )
+        ep = ms.Endpoint(port, server.key)
+        assert ep.request("/health")["temp"] == reranker_service.TEMP
+        sup.children["rerank"], sup.endpoints["rerank"] = SimpleNamespace(pid=301, alive=lambda: True, stop=lambda: None), ep
+        sup.children["embed"], sup.endpoints["embed"] = SimpleNamespace(pid=300, alive=lambda: True, stop=lambda: None), ms.Endpoint(port, server.key)
+        hot_dir = tmp_path / "runtime"
+        hot_dir.mkdir(parents=True, exist_ok=True)
+        worker = WorkerV2(
+            tmp_path / "mem_v2.sqlite", hot_dir=hot_dir, background=False, prewarm=False,
+            embedder=None, supervisor=sup, retrieval_profile="c1_live",
+            cloud_llm_enabled=False, route_status="disabled",
+        )
+        holder[0] = worker
+        assert isinstance(worker._reranker, retrieval.SupervisedReranker)
+        _rpc(worker, "memory.edit_or_create", {
+            "subject": "Quartz-42", "text": "Quartz-42 uses SQLite WAL mode for crash-safe persistence.",
+            "kind": "fact", "importance": 4,
+        })
+        direct = worker._reranker.rerank("Quartz-42 SQLite WAL", ["Quartz-42 uses SQLite WAL mode"])
+        assert direct["model_used"] == "0.6b" and direct["margins"] == [3.5] and 0.7 < direct["scores"][0] < 1.0
+        q_params = {"query": "Quartz-42 SQLite WAL", "purpose": "active", "mode": "local", "retrieval_profile": "c1_live"}
+        l0 = _rpc(worker, "recall.query", q_params)["result"]
+        assert l0["level"] == "L0" and l0["rerank_model_used"] == "0.6b" and l0["rerank_fallback"] is None
+        assert len(l0["items"]) == 1 and stub.calls == 2
+
+        # 3. Deterministic timeout + HTTP 503 busy -> clean L2 fallback and cooldown without unhandled errors.
+        with pytest.raises(core_text.BackendUnavailable, match="rerank_timeout"):
+            worker._reranker.rerank("Quartz-42", ["doc"], deadline=time.monotonic() - 1.0)
+        server.busy.acquire()
+        try:
+            assert raw_req("POST", "/rerank", auth, {"query": "q", "docs": ["d"]})[0] == 503
+            with pytest.raises(core_text.BackendUnavailable, match="rerank_unavailable"):
+                worker._reranker.rerank("Quartz-42", ["doc"])
+            l2 = _rpc(worker, "recall.query", q_params)["result"]
+            assert l2["level"] == "L2" and l2["rerank_model_used"] is None
+            assert l2["rerank_fallback"] == "rerank_unavailable" and len(l2["items"]) == 1
+        finally:
+            server.busy.release()
+        calls_after_503 = stub.calls
+        assert _rpc(worker, "recall.query", q_params)["result"]["level"] == "L2" and stub.calls == calls_after_503
+
+        # 4. GPU disallow -> degrades cleanly to L3 without calling loopback GPU scorer.
+        worker.hot_path.reset()
+        worker.gpu_allowed = False
+        calls_before_l3 = stub.calls
+        with pytest.raises(core_text.BackendUnavailable, match="rerank_unavailable"):
+            worker._reranker.rerank("Quartz-42", ["doc"])
+        l3 = _rpc(worker, "recall.query", q_params)["result"]
+        assert l3["level"] == "L3" and l3["rerank_model_used"] is None and len(l3["items"]) == 1
+        assert stub.calls == calls_before_l3
+        hs = _rpc(worker, "health.status")["result"]
+        assert hs["local_models"]["gpu_allowed"] is False and hs["local_models"]["level"] == "L3"
+        assert hs["retrieval_health"]["level"] == "L3" and hs["retrieval_health"]["reason"] == "gpu_disabled"
+    finally:
+        if worker is not None:
+            worker.close()
+        elif sup is not None:
+            sup.close()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5.0)
+
+
+def test_recall_confirm_accepts_hyphenated_tool_calls(tmp_path: Path):
+    worker, _, _ = _make_worker(tmp_path)
+    try:
+        mid = int(_rpc(
+            worker,
+            "memory.edit_or_create",
+            {"subject": "Helix Editor", "text": "Helix uses tree-sitter grammars.", "kind": "fact"},
+        )["result"]["id"])
+        recalled = _rpc(
+            worker,
+            "recall.query",
+            {
+                "session_id": "sess-tool-calls",
+                "query": "Helix tree-sitter",
+                "current_user_text": "What grammar engine does Helix use?",
+                "purpose": "active",
+                "mode": "fts",
+                "turnId": "turn-tc-1",
+                "requestId": "req-tc-1",
+                "defer_confirmation": True,
+            },
+        )["result"]
+        cid = recalled["confirmation_id"]
+        base = {
+            **recalled["binding"],
+            "confirmation_id": cid,
+            "current_user_text": "What grammar engine does Helix use?",
+            "mem_ids": [mid],
+            "archive_ids": [],
+        }
+        assert cid and any(it["mem_id"] == mid for it in recalled["items"])
+        for bad in (
+            {"delivered_output": True, "delivery_outcome": "aborted"},
+            {"delivered_output": True, "delivery_outcome": "error"},
+            {"delivered_output": False, "delivery_outcome": "tool-calls"},
+        ):
+            assert _rpc(worker, "recall.confirm", {**base, **bad})["result"]["confirmed"] is False
+
+        ok = _rpc(
+            worker,
+            "recall.confirm",
+            {**base, "delivered_output": True, "delivery_outcome": "tool-calls"},
+        )["result"]
+        assert ok["confirmed"] is True
+        dup = _rpc(
+            worker,
+            "recall.confirm",
+            {**base, "delivered_output": True, "delivery_outcome": "tool-calls"},
+        )["result"]
+        assert dup["confirmed"] is False and dup.get("duplicate") is True
+    finally:
+        worker.close()
+
+
+def test_prospective_respects_owner_timezone(monkeypatch):
+    from datetime import datetime, timezone
+    from sandbox_v2 import prospective
+
+    now = datetime(2026, 6, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+    event_at = datetime(2026, 6, 15, 20, 0, 0, tzinfo=timezone.utc).timestamp()
+    midnight_utc = datetime(2026, 6, 16, 0, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    monkeypatch.setenv("DSH_OWNER_TIMEZONE", "UTC")
+    utc_stamp = prospective.event_stamp("2026-06-15T10:00:00")
+    utc_date_stamp = prospective.event_stamp("2026-06-15")
+    utc_end_rel = prospective.event_end("明天面试", now)
+    utc_end_cal = prospective.event_end("6月20日面试", now)
+    utc_key = prospective.matter_key("技术面试", event_at, "event")
+    utc_mid_key = prospective.matter_key("技术面试", midnight_utc, "event")
+
+    monkeypatch.setenv("DSH_OWNER_TIMEZONE", "Asia/Shanghai")
+    sh_stamp = prospective.event_stamp("2026-06-15T10:00:00")
+    sh_date_stamp = prospective.event_stamp("2026-06-15")
+    sh_end_rel = prospective.event_end("明天面试", now)
+    sh_end_cal = prospective.event_end("6月20日面试", now)
+    sh_key = prospective.matter_key("技术面试", event_at, "event")
+    sh_mid_key = prospective.matter_key("技术面试", midnight_utc, "event")
+
+    assert utc_stamp - sh_stamp == 8 * 3600
+    assert utc_date_stamp - sh_date_stamp == 8 * 3600
+    assert utc_end_rel == datetime(2026, 6, 17, 0, 0, tzinfo=timezone.utc).timestamp()
+    assert sh_end_rel == datetime(2026, 6, 17, 16, 0, tzinfo=timezone.utc).timestamp()
+    assert utc_end_cal - sh_end_cal == 8 * 3600
+    assert utc_key == ("技术面试", "2026-06-15", "event")
+    assert sh_key == ("技术面试", "2026-06-16", "event")
+    assert utc_mid_key == ("技术面试", "2026-06-15", "event")
+    assert sh_mid_key == ("技术面试", "2026-06-16", "event")
+
+
+def test_model_supervisor_close_isolation_and_blank_model_root(tmp_path: Path, monkeypatch):
+    import importlib.util
+    from types import SimpleNamespace
+    from sandbox_v2 import model_supervisor as ms
+
+    events = []
+    sup = ms.ModelSupervisor(monitor=False)
+    sup.endpoints["embed"] = SimpleNamespace(close=lambda: events.append("ep"))
+    sup.job = SimpleNamespace(close=lambda: (events.append("job"), (_ for _ in ()).throw(OSError("job_err"))))
+    sup.children["embed"] = SimpleNamespace(
+        stop=lambda: (events.append("child1"), (_ for _ in ()).throw(TimeoutError("stuck")))
+    )
+    sup.children["rerank"] = SimpleNamespace(stop=lambda: events.append("child2"))
+    sup._native = SimpleNamespace(close=lambda: events.append("native"))
+
+    sup.close()
+    assert events == ["ep", "job", "child1", "child2", "native"]
+    assert sup.job is None and not sup.children and not sup.endpoints and sup._native is None
+
+    monkeypatch.delenv("DSH_MEM_MODEL_ROOT", raising=False)
+    default_candidates = ms.model_candidates()
+    for blank in ("", "   "):
+        monkeypatch.setenv("DSH_MEM_MODEL_ROOT", blank)
+        assert ms.model_candidates() == default_candidates
+        assert ms.inspect_model_assets().get("error") != "absolute_model_root_required"
+    assert ms.model_candidates("") == default_candidates
+
+    monkeypatch.setenv("DSH_MEM_MODEL_ROOT", "./relative")
+    rel_env = ms.inspect_model_assets()
+    assert rel_env["ok"] is False and rel_env["error"] == "absolute_model_root_required"
+    rel_arg = ms.inspect_model_assets("./relative")
+    assert rel_arg["ok"] is False and rel_arg["error"] == "absolute_model_root_required"
+
+    monkeypatch.delenv("MEM_RERANK_PYTHON", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    local_app = tmp_path / "localapp"
+    py312 = local_app / "Programs/Python/Python312/python.exe"
+    py312.parent.mkdir(parents=True, exist_ok=True)
+    py312.write_bytes(b"")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    assert ms.torch_python() == str(py312)
+    py313 = local_app / "Programs/Python/Python313/python.exe"
+    py313.parent.mkdir(parents=True, exist_ok=True)
+    py313.write_bytes(b"")
+    assert ms.torch_python() == str(py313)
+
+
+def test_host_rpc_bridge_and_llm_queue_offline(tmp_path: Path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from sandbox_v2 import llm_queue, sandbox_guard
+    from sandbox_v2.worker.host_rpc import HostRpcBridge
+
+    # 1. HostRpcBridge begin -> resolve_response -> finish and abort -> host.abort.
+    sent = []
+    stub_worker = SimpleNamespace(
+        queue=SimpleNamespace(cloud_llm_enabled=True),
+        _serving=True,
+        _closing=False,
+        _stop=threading.Event(),
+        write_response=sent.append,
+    )
+    rpc_bridge = HostRpcBridge(stub_worker)
+    h1 = rpc_bridge.begin("sys", "usr", max_tokens=1024, caller={"sessionId": "s1"})
+    assert HostRpcBridge.is_abort_handle(h1) and sent[-1]["method"] == "host.llm_complete"
+    rpc_bridge.resolve_response({"jsonrpc": "2.0", "id": h1.request_id, "result": {"ok": True, "text": '{"memories":[]}'}})
+    assert rpc_bridge.finish(h1, timeout=1.0) == {"ok": True, "text": '{"memories":[]}'}
+
+    h2 = rpc_bridge.begin("sys", "usr", max_tokens=2048)
+    rpc_bridge.abort(h2)
+    assert sent[-1] == {"jsonrpc": "2.0", "method": "host.abort", "params": {"id": h2.request_id}}
+    assert rpc_bridge.finish(h2, timeout=1.0) == {"ok": False, "error": "aborted", "cancelled": True}
+
+    # 2. LLMQueue enqueue/drain happy path, credential rejection, truncated 1024->2048 retry, and privacy revoke.
+    monkeypatch.setenv("DSH_MEM_SANDBOX", "1")
+    monkeypatch.setenv("DSH_MEM_SANDBOX_TEST_ROOT", str(tmp_path))
+    budgets, aborted, applied, responses = [], [], [], []
+
+    class _StubBridge:
+        requires_authorization = True
+        def can_serve(self):
+            return True
+        def complete(self, system, user, *, max_tokens=1024, defer=False, caller=None, reasoning_effort=None):
+            budgets.append(max_tokens)
+            return ("stub", len(budgets))
+        @staticmethod
+        def is_abort_handle(value):
+            return isinstance(value, tuple) and len(value) == 2 and value[0] == "stub"
+        def abort(self, handle):
+            aborted.append(handle)
+        def finish(self, handle):
+            action = responses.pop(0)
+            return action(handle) if callable(action) else action
+
+    conn = sandbox_guard.connect(tmp_path / "queue.sqlite", create=True)
+    try:
+        queue = llm_queue.LLMQueue(cloud_bridge=_StubBridge(), cloud_llm_enabled=True, route_status="ready")
+        queue.sync_privacy(conn, {})
+        queue.sync_privacy(conn, {"session_id": "s1", "binding_epoch": "ep-1", "identity_scope": "owner", "authVersion": 1})
+        prepare = lambda _c, _k, _p: ("distill system", "distill user")
+        apply_fn = lambda _c, _k, _p, obj: (applied.append(obj), {"count": len(obj["memories"])})[1]
+        now = 1_750_000_000.0
+        base_payload = {"session_id": "s1", "turns": ["我习惯用深色主题写代码。"]}
+
+        responses.append({"ok": True, "text": '{"memories":[]}'})
+        queue.enqueue(conn, "window_distill", base_payload, key="k-ok", now=now)
+        res_ok = queue.drain_one(conn, prepare, apply_fn, now=now)
+        assert res_ok["status"] == "done" and res_ok["result"] == {"count": 0} and len(applied) == 1
+
+        responses.append({"ok": True, "text": json.dumps({"memories": [], "note": "Bearer " + "tok9876543210abc"})})
+        tid_cred = queue.enqueue(conn, "window_distill", base_payload, key="k-cred", now=now)
+        res_cred = queue.drain_one(conn, prepare, apply_fn, now=now)
+        assert res_cred == {"status": "rejected", "id": tid_cred}
+
+        budgets.clear()
+        responses.extend([{"ok": False, "error": "truncated"}, {"ok": True, "text": '{"memories":[]}'}])
+        queue.enqueue(conn, "window_distill", base_payload, key="k-trunc", now=now)
+        res_trunc = queue.drain_one(conn, prepare, apply_fn, now=now)
+        assert res_trunc["status"] == "done" and budgets == [1024, 2048]
+
+        t_inflight = queue.enqueue(conn, "window_distill", base_payload, key="k-priv-1", now=now)
+        t_queued = queue.enqueue(conn, "window_distill", base_payload, key="k-priv-2", now=now)
+        def _revoke_in_flight(_handle):
+            queue.sync_privacy(conn, {"session_id": "s1", "privateMode": True})
+            return {"ok": False, "error": "aborted", "cancelled": True}
+        responses.append(_revoke_in_flight)
+        res_priv = queue.drain_one(conn, prepare, apply_fn, now=now)
+        assert res_priv == {"id": t_inflight, "status": "rejected"} and len(aborted) == 1
+        rows = {r["id"]: (r["status"], r["last_error"]) for r in conn.execute(
+            "SELECT id,status,last_error FROM llm_task_queue WHERE id IN (?,?)", (t_inflight, t_queued)
+        )}
+        assert rows == {t_inflight: ("rejected", "privacy_revoked"), t_queued: ("rejected", "privacy_revoked")}
+        with pytest.raises(llm_queue.TaskRejected):
+            queue.enqueue(conn, "window_distill", base_payload, key="k-priv-3", now=now)
+    finally:
+        conn.close()
+
+
+def test_file_lock_cross_process_contention(tmp_path: Path):
+    from file_lock import file_lock
+
+    lock_path = tmp_path / "cross_proc.lock"
+    proc = subprocess.Popen(
+        [sys.executable, str(RUNTIME_ROOT / "file_lock.py"), str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.read(1) == b"1"
+        with pytest.raises(TimeoutError):
+            with file_lock(lock_path, deadline=time.monotonic() + 0.02):
+                pass
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+    assert proc.returncode == 0
+    with file_lock(lock_path, deadline=time.monotonic() + 0.5):
+        pass
+
+
 

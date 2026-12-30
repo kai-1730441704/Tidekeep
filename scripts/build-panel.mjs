@@ -25,21 +25,28 @@ const ALLOWED_EXTERNAL_SET = new Set(ALLOWED_EXTERNALS);
 
 function loadEsbuild() {
   const req = createRequire(import.meta.url);
+  const envPath = String(process.env.ESBUILD_PATH || '').trim();
+  if (envPath) {
+    const resolved = path.resolve(envPath);
+    let mod;
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        const mainJs = path.join(resolved, 'lib', 'main.js');
+        mod = req(fs.existsSync(mainJs) ? mainJs : resolved);
+      } else {
+        mod = req(resolved);
+      }
+    } catch (err) {
+      throw new Error(`Unable to resolve esbuild from ESBUILD_PATH=${envPath}. (${err?.message || 'not found'})`);
+    }
+    if (mod && typeof mod.build === 'function') return mod;
+    throw new Error(`Invalid esbuild module at ESBUILD_PATH=${envPath}: missing build() export.`);
+  }
+
   const candidates = [
     () => req('esbuild'),
     () => createRequire(path.join(PANEL_DIR, 'package.json'))('esbuild'),
   ];
-  const envPath = String(process.env.ESBUILD_PATH || '').trim();
-  if (envPath) {
-    const resolved = path.resolve(envPath);
-    candidates.push(() => {
-      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-        const mainJs = path.join(resolved, 'lib', 'main.js');
-        return req(fs.existsSync(mainJs) ? mainJs : resolved);
-      }
-      return req(resolved);
-    });
-  }
 
   let lastErr;
   for (const attempt of candidates) {
@@ -322,6 +329,43 @@ async function main() {
   const bundle = lines.join('\n');
 
   const verifiedDeps = verifyInVm(bundle, depsList);
+  const checkOnly = process.argv.includes('--check');
+
+  if (checkOnly) {
+    if (!fs.existsSync(OUT_FILE)) {
+      console.error(`[build-panel] CHECK FAILED: missing bundle at ${OUT_FILE}. Run \`npm run build:panel\`.`);
+      process.exitCode = 1;
+      return;
+    }
+    const existingRaw = fs.readFileSync(OUT_FILE, 'utf8');
+    const existingNormalized = existingRaw.replace(/\r\n/g, '\n');
+    if (existingNormalized !== bundle) {
+      const expectedBytes = Buffer.byteLength(bundle, 'utf8');
+      const actualBytes = Buffer.byteLength(existingNormalized, 'utf8');
+      const expectedSha = crypto.createHash('sha256').update(bundle, 'utf8').digest('hex');
+      const actualSha = crypto.createHash('sha256').update(existingNormalized, 'utf8').digest('hex');
+      console.error(
+        `[build-panel] CHECK FAILED: ${OUT_FILE} is out of sync with src-client.\n` +
+        `  expected: ${expectedBytes} bytes (sha256:${expectedSha})\n` +
+        `  actual:   ${actualBytes} bytes (sha256:${actualSha})\n` +
+        `Run \`npm run build:panel\` to regenerate plugins/dsh-memory-panel/client.js.`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify({
+      ok: true,
+      mode: 'check',
+      inSync: true,
+      output: OUT_FILE,
+      bytes: Buffer.byteLength(bundle, 'utf8'),
+      cssVersion,
+      externals: verifiedDeps,
+      vmVerified: true,
+    }, null, 2));
+    return;
+  }
+
   fs.writeFileSync(OUT_FILE, bundle, 'utf8');
 
   console.log(JSON.stringify({

@@ -134,6 +134,8 @@ Cat 5 为刻意调换说话人或前提的不可回答问题，用于衡量后�
 | `L2` · Embed-0.6B 混合 | `0.00%` | `37.22%` | `5.928` | `171.52 ms` | `446` (`actor_missing: 53`, `low_margin_fp: 393`) |
 | **`L0` · 双 0.6B + C1** | **`55.83%`** *(留出 `test8` `54.93%`)* | **`12.56%`** | **`0.650`** | **`134.70 ms`** | `197` (`actor_missing: 40`, `veto_bypass_high_rr: 119`, `low_margin_fp: 18`, `non_actor_premise_swap: 20`) |
 
+> 注：上表中 LoCoMo `L3` / `L2` 两组评测的是未施加门控的原始基线（`profile="v2_safe"`、`level=None`），用于对照纯底层召回行为；生产链路中 `worker/recall.py` 会显式透传降级档位（`L3`/`L2`），并与宿主侧 `evidence.js` 证据门控协同拦截。
+
 ### 3.4 与外部记忆/RAG 方案的架构与评测口径对比
 
 下表汇总本套件与两类常见外部方案在部署架构与评测口径上的主要差异；如需端到端 QA（`J-score` / Token-F1）对比，可直接运行第 5 节的 `--qa-eval` 命令：
@@ -195,8 +197,9 @@ python -B benchmarks/run_locomo.py --model-root /abs/path/to/models --fork-from 
 # 先零开销估算成本（无需安装 eval 依赖；本地已缓存 locomo10.json 时零联网，首次运行请附 --download）：
 python -B benchmarks/run_locomo.py --split dev2 --pipeline enriched --qa-eval --dry-run-cost
 # 带预算上限运行（Token-F1/EM + binary LLM-Judge J-score 与 95% Wilson CI，全量 n=1,540 Cat 1-4 与隔离 n=446 Cat 5）：
-python -B benchmarks/run_locomo.py --model-root /abs/path/to/models --split all --pipeline enriched --qa-eval --max-cost-usd 5.0
+python -B benchmarks/run_locomo.py --model-root /abs/path/to/models --split all --pipeline enriched --qa-eval --max-cost-usd 5.0 --output /tmp/locomo-qa.json
 
 # 5. 实时 GPU L0 全栈 3 插件 E2E 验证（含退出后零孤儿进程 PID 校验）
 DSH_E2E_MODEL_ROOT=/abs/path/to/models npm run test:e2e
+# Windows PowerShell: $env:DSH_E2E_MODEL_ROOT="D:\models"; npm run test:e2e
 ```

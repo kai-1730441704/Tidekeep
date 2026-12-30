@@ -15,7 +15,7 @@
         # 【启用双 0.6B L0 模式时取消注释下一行】（默认：v2_safe）
         # retrieval_profile: c1_live
 
-        # Python 解释器覆盖（留空时自动探测：Windows 优先 LocalAppData 下 Python 3.13/3.12/3.11 再回退 `python`；
+        # Python 解释器覆盖（留空时自动探测：Windows 优先 LocalAppData 下 Python 3.13/3.12 再回退 `python`；
         # Linux / macOS 默认 `python3`；若使用 venv / Conda 请填绝对路径）：
         # pythonBin: python          # Windows 示例（或 D:/Python313/python.exe）
         # pythonBin: python3         # Linux / macOS 示例

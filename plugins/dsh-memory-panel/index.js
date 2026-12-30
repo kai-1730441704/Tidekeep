@@ -105,6 +105,10 @@ export function apply(ctx, rawConfig = {}) {
     },
     onNotification: (msg) => {
       if (msg?.method === 'memory.forgotten') governance.committed(msg.params);
+      else if (msg?.method === 'memory.updated' && !disposed && !state.forgetFrozen
+          && !isPanelPrivateMode() && !isPanelNoTraceMode()) {
+        broadcastPanelEvent('memory', { reason: 'memory_updated' });
+      }
     },
   });
 

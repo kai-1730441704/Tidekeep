@@ -19,31 +19,47 @@ const ALLOWED_LARGE_FILES = new Set([
   'plugins/dsh-auto-recall/lib/assets/tokenizer.json',
 ]);
 const MAX_FILE_BYTES = 512 * 1024;
-const SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.pytest_cache']);
+const SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.pytest_cache', '.venv', 'venv']);
 const FORBIDDEN_EXTENSIONS = new Set([
   '.sqlite', '.sqlite3', '.db', '.db-wal', '.db-shm', '.jsonl', '.log',
   '.gguf', '.safetensors', '.bin', '.pt', '.pth', '.onnx', '.npz', '.npy', '.env', '.pyc',
 ]);
 
 const GENERIC_RULES = [
-  { name: 'windows_user_path', re: /[A-Za-z]:\\Users\\[^\\<>\s"'`]+\\/ },
+  { name: 'windows_user_path', re: /[A-Za-z]:\\{1,2}Users\\{1,2}[^\\<>\s"'`]+\\{1,2}/ },
   { name: 'macos_user_path', re: /\/Users\/(?!<)[A-Za-z0-9._-]+\// },
   { name: 'linux_home_path', re: /\/home\/(?!<)[A-Za-z0-9._-]+\// },
   { name: 'openai_or_provider_key', re: /\bsk-[A-Za-z0-9_-]{16,}\b/ },
+  { name: 'google_api_key', re: /AIza[0-9A-Za-z_-]{20,}/ },
+  { name: 'slack_token', re: /xox[baprs]-[0-9A-Za-z-]{10,}/ },
+  { name: 'hf_token', re: /hf_[0-9A-Za-z]{20,}/ },
   { name: 'github_token', re: /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/ },
   { name: 'aws_access_key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
   { name: 'private_key_block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { name: 'forbidden_u7a33', re: /\u7a33/ },
 ];
 
 function parseArgs(argv) {
+  let rootDir = REPO_ROOT;
   let denylistPath = null;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--denylist' && argv[i + 1]) {
-      denylistPath = path.resolve(argv[i + 1]);
+    if (argv[i] === '--denylist') {
+      const val = argv[i + 1];
+      if (!val || !val.trim() || val.startsWith('--')) {
+        throw new Error('Missing value for --denylist');
+      }
+      denylistPath = path.resolve(val);
+      i += 1;
+    } else if (argv[i] === '--root') {
+      const val = argv[i + 1];
+      if (!val || !val.trim() || val.startsWith('--')) {
+        throw new Error('Missing value for --root');
+      }
+      rootDir = path.resolve(val);
       i += 1;
     }
   }
-  return { denylistPath };
+  return { rootDir, denylistPath };
 }
 
 function loadExtraRules(denylistPath) {
@@ -69,9 +85,16 @@ function walk(dir, out = []) {
   return out;
 }
 
-const { denylistPath } = parseArgs(process.argv.slice(2));
+let rootDir;
+let denylistPath;
+try {
+  ({ rootDir, denylistPath } = parseArgs(process.argv.slice(2)));
+} catch (err) {
+  console.error(`Release hygiene audit FAILED: ${err?.message || err}`);
+  process.exit(1);
+}
 const rules = [...GENERIC_RULES, ...loadExtraRules(denylistPath)];
-const files = walk(REPO_ROOT);
+const files = walk(rootDir);
 const violations = [];
 const TEST_CREDENTIAL_FIXTURES = new Set([
   'tests/py/test_memory_engine.py',
@@ -80,12 +103,19 @@ const TEST_CREDENTIAL_FIXTURES = new Set([
 ]);
 
 for (const full of files) {
-  const rel = path.relative(REPO_ROOT, full).replace(/\\/g, '/');
+  const rel = path.relative(rootDir, full).replace(/\\/g, '/');
   const stat = fs.statSync(full);
   const ext = path.extname(rel).toLowerCase();
   const base = path.basename(rel).toLowerCase();
 
-  if (FORBIDDEN_EXTENSIONS.has(ext) || base === '.env' || base.endsWith('-wal') || base.endsWith('-shm')) {
+  const isForbiddenEnv = base === '.env' || (base.startsWith('.env.') && base !== '.env.example');
+  if (
+    FORBIDDEN_EXTENSIONS.has(ext)
+    || isForbiddenEnv
+    || base.endsWith('-wal')
+    || base.endsWith('-shm')
+    || base.endsWith('-journal')
+  ) {
     violations.push({ rel, rule: 'forbidden_file_type', detail: base });
     continue;
   }

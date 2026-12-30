@@ -1027,3 +1027,99 @@ def test_doctor_round1_trace_nan_bool_zero_wal_b64_and_excluded_chunks(tmp_path:
     rep_ex = json.loads(capsys.readouterr().out)["checks"]["database"]
     assert rep_ex["ok"] is True and rep_ex["index_health"]["expectedVectors"] == 0
 
+
+def test_doctor_runtime_env_python_floor(monkeypatch):
+    from collections import namedtuple
+
+    doc = _load_script("doctor")
+    ver_cls = namedtuple("version_info", "major minor micro releaselevel serial")
+
+    monkeypatch.setattr(doc.sys, "version_info", ver_cls(3, 11, 9, "final", 0))
+    res_311 = doc.check_runtime_env()
+    assert res_311["python"] == {"version": "3.11.9", "ok": False}
+    assert res_311["ok"] is False
+    assert res_311["status"] == "fail"
+
+    monkeypatch.setattr(doc.sys, "version_info", ver_cls(3, 12, 0, "final", 0))
+    res_312 = doc.check_runtime_env()
+    assert res_312["python"] == {"version": "3.12.0", "ok": True}
+    assert res_312["ok"] is True
+    assert res_312["status"] == "ok"
+
+
+def test_backup_restore_post_restore_audit_exit_codes(tmp_path: Path, monkeypatch, capsys):
+    br = _load_script("backup-restore")
+    db_path, _ = _make_worker_db(tmp_path / "br_audit_src")
+    arc = tmp_path / "audit_snap.tar.gz"
+    assert br.main(["backup", "--db", str(db_path), "--out", str(arc)]) == 0
+    capsys.readouterr()
+
+    target_db = tmp_path / "br_audit_dst" / "mem_v2.sqlite"
+    assert br.main(["restore", "--archive", str(arc), "--db", str(target_db)]) == 0
+    capsys.readouterr()
+
+    for gov_ok, idx_ok in ((False, True), (True, False)):
+        monkeypatch.setattr(br, "_post_restore_audit", lambda _p, pair=(gov_ok, idx_ok): pair)
+        assert br.main(["restore", "--archive", str(arc), "--db", str(target_db), "--force"]) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False
+        assert out["error"] == "post_restore_audit_failed"
+        assert out["governance_ok"] is gov_ok
+        assert out["index_ok"] is idx_ok
+        assert out["pre_restore_backup"] and Path(out["pre_restore_backup"]).is_file()
+
+    monkeypatch.setattr(br, "_post_restore_audit", lambda _p: (None, None))
+    assert br.main(["restore", "--archive", str(arc), "--db", str(target_db), "--force"]) == 0
+    out_none = json.loads(capsys.readouterr().out)
+    assert out_none["ok"] is True
+    assert "error" not in out_none
+    assert out_none["governance_ok"] is None and out_none["index_ok"] is None
+
+
+def test_setup_models_validates_hf_endpoint_env(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_script("setup-models")
+    target = tmp_path / "models_env"
+
+    for bad_env in ("http://insecure.example.com", "https://user:pass@mirror.example.com"):
+        monkeypatch.setenv("HF_ENDPOINT", bad_env)
+        assert mod.main(["--model-root", str(target), "--dry-run"]) == 2
+        captured = capsys.readouterr()
+        assert "Error:" in captured.err and not captured.out
+
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.example.com/")
+    assert mod.main(["--model-root", str(target), "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["hf_endpoint"] == "https://hf-mirror.example.com"
+
+
+def test_doctor_node_timeout_and_crlf_contract_parity(tmp_path: Path, monkeypatch, capsys):
+    import subprocess as sp
+
+    doc = _load_script("doctor")
+
+    def _timeout(*_args, **_kwargs):
+        raise sp.TimeoutExpired(cmd=["node", "--version"], timeout=5)
+
+    monkeypatch.setattr(doc.subprocess, "run", _timeout)
+    env_res = doc.check_runtime_env()
+    assert env_res["node"] == {"version": None, "ok": False}
+    assert env_res["ok"] is False and env_res["status"] == "fail"
+    assert doc.main(["--json"]) == 1
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["ok"] is False
+    assert rep["checks"]["runtime_env"]["node"] == {"version": None, "ok": False}
+    monkeypatch.undo()
+
+    fake_repo = tmp_path / "fake_repo_crlf"
+    for rels in doc.CONTRACT_GROUPS.values():
+        for rel in rels:
+            dst = fake_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / rel, dst)
+    crlf_target = fake_repo / "plugins/dsh-auto-recall/lib/_contracts/credentials.json"
+    lf_bytes = crlf_target.read_bytes().replace(b"\r\n", b"\n")
+    crlf_target.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+    c_res = doc.check_contracts(fake_repo)
+    assert c_res["ok"] is True
+    assert c_res["groups"]["credentials.json"]["ok"] is True
+

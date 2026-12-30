@@ -200,12 +200,14 @@ else:
 
         def close(self):
             self._closed = True
-            for c, _ in self._children:
-                try:
-                    c.stop()
-                except OSError:
-                    pass
-            self._children.clear()
+            try:
+                for c, _ in self._children:
+                    try:
+                        c.stop()
+                    except (OSError, subprocess.SubprocessError, TimeoutError):
+                        pass
+            finally:
+                self._children.clear()
 
     class Nvml:
         def __init__(self):

@@ -35,6 +35,12 @@ jobs:
       - name: Release hygiene audit
         run: node scripts/audit-privacy.mjs
 
+      - name: Verify panel bundle freshness (esbuild@0.25.5 --check)
+        run: |
+          mkdir -p "$RUNNER_TEMP/panel-esbuild"
+          npm --prefix "$RUNNER_TEMP/panel-esbuild" install --no-save --no-audit --no-fund esbuild@0.25.5
+          ESBUILD_PATH="$RUNNER_TEMP/panel-esbuild/node_modules/esbuild" node scripts/build-panel.mjs --check
+
       - name: Smoke check Ops CLIs (doctor & setup-models dry-run)
         run: |
           python -B scripts/doctor.py --json
@@ -75,3 +81,52 @@ jobs:
         env:
           DSH_MEM_NO_PREWARM: "1"
         run: python -m pytest tests/py/test_locomo_eval.py -v
+
+  verify-node24:
+    name: Verify (Node 24 + Python 3.12)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@v5
+        id: setup-py
+        with:
+          python-version: "3.12"
+
+      - name: Install Python runtime & test dependencies
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Release hygiene audit
+        run: node scripts/audit-privacy.mjs
+
+      - name: Run Python core test suite (Python 3.12 floor)
+        env:
+          DSH_MEM_NO_PREWARM: "1"
+        run: python -m pytest tests/py --ignore=tests/py/test_locomo_eval.py -q
+
+      - name: Run Node plugin test suites (panel, auto-recall, continuity)
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            node --test --test-concurrency=2 tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs
+          else
+            node --test tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs
+          fi
+
+      - name: Run full-stack real-process E2E suite (3 plugins + worker_v2, CPU / L3 mode)
+        env:
+          DSH_MEM_NO_PREWARM: "1"
+          DSH_PYTHON_BIN: ${{ steps.setup-py.outputs.python-path }}
+        run: node --test tests/e2e/*.test.mjs

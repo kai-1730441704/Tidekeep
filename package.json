@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build:panel": "node scripts/build-panel.mjs",
+    "build:panel:check": "node scripts/build-panel.mjs --check",
     "test:js": "node --test tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs",
     "test:e2e": "node --test tests/e2e/*.test.mjs",
     "test:py": "python -m pytest tests/py",
@@ -19,6 +20,6 @@
     "bench:write": "python benchmarks/run_write_pipeline.py --fts-only --output benchmarks/write_pipeline_results.fts.json"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "esbuild": "0.25.5"
   }
 }
