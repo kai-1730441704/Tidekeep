@@ -4,6 +4,7 @@ import math
 import re
 import threading
 import time
+import weakref
 
 import numpy as np
 
@@ -111,12 +112,27 @@ def _is_actor_conflict(item, q_actors):
 
 def _get_facet_matrix(embedder, dim, deadline):
     model_id = getattr(embedder, "model", None)
-    fkey = (type(embedder), model_id if model_id is not None else id(embedder), int(dim))
-    with _FACET_LOCK:
-        cached = _FACET_CACHE.get(fkey)
-        if cached is not None:
-            _FACET_CACHE.move_to_end(fkey)
-            return cached
+    if model_id is not None:
+        fkey = ("model", type(embedder), model_id, int(dim))
+        emb_ref = None
+        cacheable = True
+    else:
+        fkey = ("id", type(embedder), id(embedder), int(dim))
+        try:
+            emb_ref = weakref.ref(embedder)
+            cacheable = True
+        except TypeError:
+            emb_ref = None
+            cacheable = False
+    if cacheable:
+        with _FACET_LOCK:
+            entry = _FACET_CACHE.get(fkey)
+            if entry is not None:
+                cached_ref, cached_mat = entry
+                if model_id is not None or (cached_ref is not None and cached_ref() is embedder):
+                    _FACET_CACHE.move_to_end(fkey)
+                    return cached_mat
+                _FACET_CACHE.pop(fkey, None)
     if deadline - time.monotonic() <= 0.20:
         return None
     texts = list(_SEMANTIC_FACETS)
@@ -146,11 +162,12 @@ def _get_facet_matrix(embedder, dim, deadline):
         return None
     f_mat = (arr / norms).astype(np.float32, copy=False)
     f_mat.flags.writeable = False
-    with _FACET_LOCK:
-        _FACET_CACHE[fkey] = f_mat
-        _FACET_CACHE.move_to_end(fkey)
-        while len(_FACET_CACHE) > 4:
-            _FACET_CACHE.popitem(last=False)
+    if cacheable:
+        with _FACET_LOCK:
+            _FACET_CACHE[fkey] = (emb_ref, f_mat)
+            _FACET_CACHE.move_to_end(fkey)
+            while len(_FACET_CACHE) > 4:
+                _FACET_CACHE.popitem(last=False)
     return f_mat
 
 

@@ -3912,6 +3912,8 @@ def test_wave1a_11_pass2_tail_expansion_slot1_protection_and_hotpath_isolation(t
 
 
 def test_wave1a_12_prf_actor_conflict_and_bilinear_facet_expansion(tmp_path: Path):
+    import gc
+    import weakref
     import numpy as np
     from sandbox_v2 import c1_query, retrieval, retrieval_expand, retrieval_index as shadow
     from sandbox_v2.core import db as core_db, ingest, text as core_text
@@ -4060,8 +4062,10 @@ def test_wave1a_12_prf_actor_conflict_and_bilinear_facet_expansion(tmp_path: Pat
             class _NoModelEmbed:
                 def __init__(self, axis):
                     self.axis = axis
+                    self.calls = 0
 
                 def embed(self, texts, **kw):
+                    self.calls += 1
                     v = [0.0] * 8
                     v[self.axis] = 1.0
                     return [v for _ in texts]
@@ -4069,6 +4073,54 @@ def test_wave1a_12_prf_actor_conflict_and_bilinear_facet_expansion(tmp_path: Pat
             f_m1 = retrieval_expand._get_facet_matrix(_NoModelEmbed(1), 8, time.monotonic() + 5.0)
             f_m2 = retrieval_expand._get_facet_matrix(_NoModelEmbed(2), 8, time.monotonic() + 5.0)
             assert f_m1 is not None and f_m2 is not None and not np.allclose(f_m1, f_m2)
+
+            # Live anonymous embedder hits _FACET_CACHE on repeat call.
+            live_emb = _NoModelEmbed(3)
+            f_live_1 = retrieval_expand._get_facet_matrix(live_emb, 8, time.monotonic() + 5.0)
+            f_live_2 = retrieval_expand._get_facet_matrix(live_emb, 8, time.monotonic() + 5.0)
+            assert f_live_1 is not None and f_live_1 is f_live_2 and live_emb.calls == 1
+
+            # Repeated transient instances + explicit dead-weakref id() reuse must never return stale vectors.
+            for axis in (1, 2, 1, 2):
+                f_tmp = retrieval_expand._get_facet_matrix(_NoModelEmbed(axis), 8, time.monotonic() + 5.0)
+                assert f_tmp is not None and float(f_tmp[0, axis]) > 0.99
+                gc.collect()
+
+            dead_emb = _NoModelEmbed(4)
+            dead_ref = weakref.ref(dead_emb)
+            del dead_emb
+            gc.collect()
+            assert dead_ref() is None
+            reused_emb = _NoModelEmbed(5)
+            reused_key = ("id", _NoModelEmbed, id(reused_emb), 8)
+            with retrieval_expand._FACET_LOCK:
+                retrieval_expand._FACET_CACHE[reused_key] = (dead_ref, f_m1)
+            f_reused = retrieval_expand._get_facet_matrix(reused_emb, 8, time.monotonic() + 5.0)
+            assert f_reused is not None and float(f_reused[0, 5]) > 0.99 and reused_emb.calls == 1
+            f_reused_hit = retrieval_expand._get_facet_matrix(reused_emb, 8, time.monotonic() + 5.0)
+            assert f_reused_hit is f_reused and reused_emb.calls == 1
+
+            # Non-weakrefable (__slots__ without __weakref__) anonymous embedders skip caching cleanly.
+            class _NoModelSlotsEmbed:
+                __slots__ = ("axis",)
+
+                def __init__(self, axis):
+                    self.axis = axis
+
+                def embed(self, texts, **kw):
+                    v = [0.0] * 8
+                    v[self.axis] = 1.0
+                    return [v for _ in texts]
+
+            with pytest.raises(TypeError):
+                weakref.ref(_NoModelSlotsEmbed(1))
+            f_s1 = retrieval_expand._get_facet_matrix(_NoModelSlotsEmbed(1), 8, time.monotonic() + 5.0)
+            f_s2 = retrieval_expand._get_facet_matrix(_NoModelSlotsEmbed(2), 8, time.monotonic() + 5.0)
+            assert (
+                f_s1 is not None and f_s2 is not None
+                and float(f_s1[0, 1]) > 0.99 and float(f_s2[0, 2]) > 0.99
+                and not np.allclose(f_s1, f_s2)
+            )
 
             items_af, _ = retrieval.recall(
                 conn, "Would Caroline likely enjoy outdoor wildlife photography?", purpose="active",
